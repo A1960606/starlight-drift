@@ -5,8 +5,11 @@ import { RNG, clamp, distance, hashSeed, TAU } from './rng.js';
 
 export const GOAL_RESOURCES = 120;
 export const MAX_FUEL = 100;
+export const MAX_HULL = 100;
 export const PLANET_DOCK_PAD = 42;
 export const STATION_DOCK_PAD = 26;
+export const SHIP_COLLISION_RADIUS = 12;
+export const HULL_HIT_COOLDOWN = 1.5;
 
 export function fmtTime(seconds) {
   const s = Math.max(0, Math.floor(seconds));
@@ -29,7 +32,11 @@ export function notify(state, text, detail = '', tone = 'info', duration = 3.8) 
 export function createState(seed = 1, options = {}) {
   const world = createWorld(seed);
   const beacon = world.planets.find((p) => p.id === 'beacon');
-  const planets = world.planets.map((p) => ({ ...p, remaining: p.amount, visited: false }));
+  const planets = world.planets.map((p) => ({
+    ...p,
+    remaining: p.id === 'beacon' ? 0 : p.amount,
+    visited: p.id === 'beacon',
+  }));
   const ship = {
     x: beacon.x + 178,
     y: beacon.y + 186,
@@ -37,6 +44,7 @@ export function createState(seed = 1, options = {}) {
     vx: 0,
     vy: 0,
     thrust: 0,
+    boost: 0,
   };
   const state = {
     seed: world.seed,
@@ -45,14 +53,17 @@ export function createState(seed = 1, options = {}) {
     world,
     planets,
     stations: world.stations.map((s) => ({ ...s })),
-    visited: new Set(),
+    visited: new Set(['beacon']),
     collected: new Set(),
     log: [],
     time: 0,
     fuel: MAX_FUEL,
     maxFuel: MAX_FUEL,
+    hull: MAX_HULL,
+    maxHull: MAX_HULL,
+    hullInvulnUntil: 0,
     cargo: 0,
-    credits: 260,
+    credits: 0,
     ship,
     camera: { x: ship.x, y: ship.y, shake: 0 },
     course: null,
@@ -69,6 +80,7 @@ export function createState(seed = 1, options = {}) {
     fxRng: new RNG(hashSeed(`fx/${world.seed}`)),
     lastInput: null,
   };
+  addLog(state, 'Departed Beacon Prime // home port charted.', 'system', 0);
   return state;
 }
 
@@ -77,10 +89,10 @@ export function newRun(seed) {
   state.mode = 'playing';
   state.time = 0;
   state.fuel = MAX_FUEL;
+  state.hull = MAX_HULL;
   state.cargo = 0;
-  state.credits = 260;
-  addLog(state, 'Launch clamps released // Helios Reach charts synced.', 'system');
-  notify(state, 'EXPEDITION LIVE', 'Chart six worlds · recover 120 resource units', 'scan', 4.5);
+  state.credits = 0;
+  notify(state, 'EXPEDITION LIVE', 'Chart five outer worlds · recover 120 resource units', 'scan', 4.5);
   return state;
 }
 
@@ -140,8 +152,10 @@ export function plotCourse(state, kind, target) {
     radius: target.radius,
   };
   const detail = kind === 'planet'
-    ? `${target.resource} · ${target.remaining ?? target.amount} units remain`
-    : 'Derelict fuel cache · refuel on arrival';
+    ? (target.id === 'beacon'
+      ? 'Home port · archive checkpoint'
+      : `${target.resource} · ${target.remaining ?? target.amount} units remain`)
+    : 'Derelict fuel cache · fuel + hull repair on arrival';
   notify(state, 'COURSE PLOTTED', `${target.name} // ${detail}`, 'scan', 2.8);
   addLog(state, `Course plotted → ${target.name}.`, 'system');
 }
@@ -156,17 +170,53 @@ export function dockAt(state, kind, target) {
   if (!canDock(state, kind, target)) return null;
   state.course = null;
   if (kind === 'station') {
-    const need = state.maxFuel - state.fuel;
+    const fuelNeed = state.maxFuel - state.fuel;
+    const hullNeed = state.maxHull - state.hull;
+    const patch = Math.min(40, hullNeed);
     state.fuel = state.maxFuel;
-    if (need > 0.4) {
-      addLog(state, `Refuel — ${target.name} // +${Math.round(need)} fuel cells scavenged.`, 'fuel');
-      notify(state, `FUEL ${Math.round(state.fuel)} / ${state.maxFuel}`, `${target.name} fuel cache tapped`, 'good', 3.4);
+    state.hull = Math.min(state.maxHull, state.hull + 40);
+    if (patch > 0) {
+      addLog(state, `Hull patched +${Math.round(patch)} // ${target.name}.`, 'fuel');
+    }
+    if (fuelNeed > 0.4) {
+      addLog(state, `Refuel — ${target.name} // +${Math.round(fuelNeed)} fuel cells scavenged.`, 'fuel');
+      notify(
+        state,
+        `FUEL ${Math.round(state.fuel)} / ${state.maxFuel}`,
+        patch > 0 ? `HULL PATCHED +${Math.round(patch)} // ${target.name}` : `${target.name} fuel cache tapped`,
+        'good',
+        3.6,
+      );
       spawnRing(state, target.x, target.y, '#79f4ce', 80);
     } else {
       addLog(state, `Docked at ${target.name} // tanks already full.`, 'fuel');
-      notify(state, 'TANKS FULL', `${target.name} // no fuel transferred`, 'info', 2.4);
+      notify(
+        state,
+        patch > 0 ? 'HULL PATCHED' : 'TANKS FULL',
+        `FUEL ${Math.round(state.fuel)} / ${state.maxFuel} // ${target.name}`,
+        patch > 0 ? 'good' : 'info',
+        2.8,
+      );
     }
-    return { kind: 'station', target, refuelled: Math.max(0, need) };
+    return { kind: 'station', target, refuelled: Math.max(0, fuelNeed), repaired: Math.round(patch) };
+  }
+
+  // Beacon Prime is the expedition's home port: it is charted from the start and
+  // never yields cargo. It only accepts the archive once all five outer worlds are done.
+  if (target.id === 'beacon') {
+    if (state.visited.size >= 6 && state.cargo >= GOAL_RESOURCES) {
+      completeMission(state);
+      return { kind: 'planet', target, amount: 0, firstVisit: false };
+    }
+    addLog(state, 'Beacon Prime // home port — archive upload needs all five outer worlds charted.', 'system');
+    notify(
+      state,
+      'ARCHIVE INCOMPLETE',
+      `${state.visited.size - 1}/5 outer worlds charted · ${Math.min(state.cargo, GOAL_RESOURCES)}/${GOAL_RESOURCES} units`,
+      'info',
+      3.8,
+    );
+    return { kind: 'planet', target, amount: 0, firstVisit: false };
   }
 
   const firstVisit = !state.visited.has(target.id);
@@ -177,27 +227,29 @@ export function dockAt(state, kind, target) {
     target.remaining = 0;
     state.collected.add(target.id);
     state.cargo += amount;
-    state.credits += amount * 8;
+    state.credits = state.cargo * 8;
     const headline = firstVisit ? 'FIRST CONTACT' : 'RECOVERY COMPLETE';
     addLog(state, `${firstVisit ? 'First contact' : 'Recovery'} — ${target.name} // ${amount} ${target.resource}.`, 'discover');
-    notify(state, `${headline} // +${amount} ${target.resourceShort}`, `${target.name} archive synced · +${amount * 8} credits`, 'good', 4.6);
+    notify(state, `${headline} // +${amount} ${target.resourceShort}`, `${target.name} archive synced · salvage ${fmtNumber(state.credits)}`, 'good', 4.6);
     spawnRing(state, target.x, target.y, target.accent, target.radius * 1.8);
     for (let i = 0; i < 16; i++) spawnSpark(state, target.x, target.y, target.accent);
   } else {
     addLog(state, `Contact — ${target.name} // resource deposit already recovered.`, 'info');
     notify(state, 'DEPOSIT EMPTY', `${target.name} // no resources remain`, 'info', 2.6);
   }
-
-  if (target.id === 'beacon') {
-    if (state.visited.size >= 6 && state.cargo >= GOAL_RESOURCES) {
-      completeMission(state);
-    } else if (state.visited.size >= 6 || state.cargo >= GOAL_RESOURCES) {
-      addLog(state, 'Beacon Prime archive ready // mission requirements not yet complete.', 'system');
-    } else {
-      addLog(state, `Beacon Prime // return when all six worlds are charted and ${GOAL_RESOURCES} units are aboard.`, 'system');
-    }
-  }
   return { kind: 'planet', target, amount: target.amount, firstVisit };
+}
+
+export function computeGrade(state) {
+  if (state.time <= 480 && state.fuel >= 40 && state.hull >= 80) return 'S';
+  if (state.time <= 600 && state.fuel >= 25) return 'A';
+  return 'B';
+}
+
+export function gradeComment(grade) {
+  if (grade === 'S') return 'Clean lines, full tanks, home before dark.';
+  if (grade === 'A') return 'Archive secure. The Reach left its marks.';
+  return 'Signal recovered. The Kite limps home with a story.';
 }
 
 export function completeMission(state) {
@@ -205,15 +257,18 @@ export function completeMission(state) {
   state.mode = 'won';
   state.completedAt = state.time;
   addLog(state, 'Mission complete // expedition archive transmitted to Beacon Prime.', 'win');
+  const grade = computeGrade(state);
   state.summary = {
     time: state.time,
     cargo: state.cargo,
     credits: state.credits,
     visited: state.visited.size,
     fuel: state.fuel,
+    hull: state.hull,
+    grade,
     log: state.log.slice(),
   };
-  notify(state, 'MISSION COMPLETE', 'The Helios Reach is on the record.', 'win', 999);
+  notify(state, 'MISSION COMPLETE', `The Helios Reach is on the record · grade ${grade}`, 'win', 999);
   spawnRing(state, state.ship.x, state.ship.y, '#ffd37a', 160);
 }
 
@@ -228,9 +283,48 @@ export function failMission(state, reason) {
     credits: state.credits,
     visited: state.visited.size,
     fuel: 0,
+    hull: state.hull,
+    grade: '—',
     reason,
     log: state.log.slice(),
   };
+}
+
+export function checkAsteroidCollisions(state) {
+  if (state.mode !== 'playing') return null;
+  if (state.hullInvulnUntil > 0 && state.time < state.hullInvulnUntil) return null;
+  const ship = state.ship;
+  for (const asteroid of state.world.asteroids) {
+    const dx = ship.x - asteroid.x;
+    const dy = ship.y - asteroid.y;
+    const minDist = asteroid.radius + SHIP_COLLISION_RADIUS;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= minDist * minDist) continue;
+    const d = Math.max(0.001, Math.sqrt(d2));
+    const nx = dx / d;
+    const ny = dy / d;
+    const speed = Math.hypot(ship.vx, ship.vy);
+    const damage = speed > 150 ? 14 : speed < 55 ? 6 : 10;
+    state.hull = Math.max(0, state.hull - damage);
+    // Reflect the velocity across the impact normal, then bleed off half the energy.
+    const vn = ship.vx * nx + ship.vy * ny;
+    ship.vx = (ship.vx - 2 * vn * nx) * 0.5;
+    ship.vy = (ship.vy - 2 * vn * ny) * 0.5;
+    const push = minDist - d + 2;
+    ship.x += nx * push;
+    ship.y += ny * push;
+    state.hullInvulnUntil = state.time + HULL_HIT_COOLDOWN;
+    state.camera.shake = Math.max(state.camera.shake ?? 0, 8 + damage * 0.45);
+    for (let i = 0; i < 14; i++) {
+      spawnSpark(state, asteroid.x + nx * asteroid.radius, asteroid.y + ny * asteroid.radius, i % 3 === 0 ? '#ffd37a' : '#ffad5c', 150);
+    }
+    spawnRing(state, ship.x, ship.y, '#ff7c8f', 34);
+    notify(state, 'HULL IMPACT', `Asteroid strike · hull ${Math.round(state.hull)} / ${state.maxHull}`, 'danger', 3.6);
+    addLog(state, `Hull impact — asteroid field // -${damage} hull.`, 'danger');
+    if (state.hull <= 0) failMission(state, 'Hull integrity lost in the asteroid field.');
+    return { asteroid, damage, speed, hull: state.hull };
+  }
+  return null;
 }
 
 export function spawnSpark(state, x, y, color, speed = 90) {
@@ -259,16 +353,17 @@ export function seedTrail(state, count, seedOffset = 0) {
   const c = Math.cos(state.ship.angle);
   const s = Math.sin(state.ship.angle);
   for (let i = 0; i < count; i++) {
-    const back = rng.float(16, 150);
-    const side = rng.float(-9, 9);
+    const back = rng.float(16, 190);
+    const side = rng.float(-11, 11);
+    const life = rng.float(0.4, 1.5);
     state.trail.push({
       x: state.ship.x - c * back - s * side,
       y: state.ship.y - s * back + c * side,
       vx: -c * rng.float(8, 22) + rng.float(-5, 5),
       vy: -s * rng.float(8, 22) + rng.float(-5, 5),
-      life: rng.float(0.2, 1),
-      maxLife: 1,
-      size: rng.float(1.2, 4.2),
+      life,
+      maxLife: life,
+      size: rng.float(1.2, 4.6),
       color: rng.chance(0.68) ? '#67f5ff' : '#ffbf69',
     });
   }
@@ -279,17 +374,19 @@ export function emitTrail(state) {
   const r = state.fxRng;
   const c = Math.cos(state.ship.angle);
   const s = Math.sin(state.ship.angle);
+  const boost = state.ship.boost > 0;
+  const life = r.float(0.75, 1.6);
   state.trail.push({
     x: state.ship.x - c * 18 + r.float(-3, 3),
     y: state.ship.y - s * 18 + r.float(-3, 3),
-    vx: -c * r.float(12, 30) + state.ship.vx * 0.12 + r.float(-6, 6),
-    vy: -s * r.float(12, 30) + state.ship.vy * 0.12 + r.float(-6, 6),
-    life: r.float(0.45, 0.95),
-    maxLife: 1,
-    size: r.float(1.4, 4),
-    color: r.chance(0.7) ? '#6ef7ff' : '#ffc26f',
+    vx: -c * r.float(12, 30) * (boost ? 1.6 : 1) + state.ship.vx * 0.12 + r.float(-6, 6),
+    vy: -s * r.float(12, 30) * (boost ? 1.6 : 1) + state.ship.vy * 0.12 + r.float(-6, 6),
+    life,
+    maxLife: life,
+    size: r.float(1.4, boost ? 5.6 : 4.2),
+    color: boost ? (r.chance(0.5) ? '#fff3c4' : '#ffd37a') : r.chance(0.7) ? '#6ef7ff' : '#ffc26f',
   });
-  if (state.trail.length > 130) state.trail.shift();
+  if (state.trail.length > 220) state.trail.shift();
   state.trailTimer = 0;
 }
 
@@ -298,7 +395,7 @@ export function updateParticles(state, dt) {
     const p = state.trail[i];
     p.x += p.vx * dt;
     p.y += p.vy * dt;
-    p.life -= dt * 0.8;
+    p.life -= dt * 0.55;
     if (p.life <= 0) state.trail.splice(i, 1);
   }
   for (let i = state.sparks.length - 1; i >= 0; i--) {

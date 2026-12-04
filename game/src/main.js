@@ -1,7 +1,7 @@
 // STARLIGHT DRIFT — boot, query handling, flight loop, interaction, and oscillator audio.
 
 import { clamp, angleDelta, pointInRect, TAU, distance } from './rng.js';
-import { createState, newRun, dockAt, dockableNow, plotCourse, plotFreeCourse, completeMission, failMission, updateParticles, emitTrail, notify } from './state.js';
+import { createState, newRun, dockAt, dockableNow, plotCourse, plotFreeCourse, completeMission, failMission, updateParticles, emitTrail, notify, checkAsteroidCollisions, GOAL_RESOURCES } from './state.js';
 import { createShot } from './shots.js';
 import { renderGame, screenToWorld, VIEW_W, VIEW_H } from './render.js';
 import { createInput } from './input.js';
@@ -123,7 +123,7 @@ function makeAudio() {
 const audio = makeAudio();
 const params = new URLSearchParams(window.location.search);
 const shotParam = params.get('shot');
-const isShot = ['start', 'play', 'end'].includes(shotParam);
+const isShot = ['start', 'play', 'dock', 'end'].includes(shotParam);
 const rawSeed = Number(params.get('seed'));
 const baseSeed = Number.isFinite(rawSeed) && rawSeed > 0 ? Math.floor(rawSeed) : isShot ? 1 : (Math.floor(Date.now() / 997) % 900000) + 1;
 
@@ -227,8 +227,8 @@ function doDock(nearest) {
     audio.fuel();
   } else if (result.amount > 0) {
     audio.discover();
-    if (state.visited.size >= 6 && state.cargo >= 120) {
-      notify(state, 'RETURN TO BEACON PRIME', 'All six worlds charted · archive ready for transmission', 'win', 5);
+    if (state.visited.size >= 6 && state.cargo >= GOAL_RESOURCES) {
+      notify(state, 'RETURN TO BEACON PRIME', 'All five outer worlds charted · archive ready for transmission', 'win', 5);
     }
   } else {
     audio.dock();
@@ -242,12 +242,35 @@ function handleDockingInput() {
 }
 
 function updateCamera(dt) {
-  const targetX = clamp(state.ship.x + state.ship.vx * 0.24, VIEW_W / 2, state.world.width - VIEW_W / 2);
-  const targetY = clamp(state.ship.y + state.ship.vy * 0.24, VIEW_H / 2, state.world.height - VIEW_H / 2);
+  // The camera may drift 180 px past the sector edge so the Kite never gets
+  // pinned against the top of the screen. The surrounding area is deep starfield.
+  const margin = 180;
+  const targetX = clamp(
+    state.ship.x + state.ship.vx * 0.35,
+    VIEW_W / 2 - margin,
+    state.world.width - VIEW_W / 2 + margin,
+  );
+  const targetY = clamp(
+    state.ship.y + state.ship.vy * 0.35,
+    VIEW_H / 2 - margin,
+    state.world.height - VIEW_H / 2 + margin,
+  );
   const ease = 1 - Math.exp(-4.2 * dt);
   state.camera.x += (targetX - state.camera.x) * ease;
   state.camera.y += (targetY - state.camera.y) * ease;
   state.camera.shake *= Math.pow(0.08, dt);
+}
+
+function asteroidAhead(state, nx, ny, range = 130) {
+  for (const asteroid of state.world.asteroids) {
+    const rx = asteroid.x - state.ship.x;
+    const ry = asteroid.y - state.ship.y;
+    const ahead = rx * nx + ry * ny;
+    if (ahead <= 0 || ahead > range + asteroid.radius) continue;
+    const lateral = Math.abs(rx * ny - ry * nx);
+    if (lateral < asteroid.radius + 24) return asteroid;
+  }
+  return null;
 }
 
 function autopilot(dt) {
@@ -271,18 +294,26 @@ function autopilot(dt) {
     return false;
   }
 
-  const desiredAngle = Math.atan2(dy, dx);
+  const nx = dist > 0.001 ? dx / dist : 0;
+  const ny = dist > 0.001 ? dy / dist : 0;
+  const obstacle = asteroidAhead(state, nx, ny, 130);
+  let desiredAngle = Math.atan2(dy, dx);
+  // Thread past a rock that is dead ahead instead of plowing straight through it.
+  if (obstacle) {
+    const lateral = (obstacle.x - state.ship.x) * ny - (obstacle.y - state.ship.y) * nx;
+    desiredAngle += (lateral > 0 ? -1 : 1) * 0.42;
+  }
   const diff = angleDelta(state.ship.angle, desiredAngle);
   state.ship.angle += clamp(diff, -2.4 * dt, 2.4 * dt);
+  state.ship.boost = 0;
   // RCS can still point the nose, but with dry tanks the autopilot must not
   // add velocity. Let momentum and drag decide whether the derelict is reachable.
   if (state.fuel <= 0) {
     state.ship.thrust = 0;
     return true;
   }
-  const desiredSpeed = Math.min(185, Math.max(14, dist * 0.62));
-  const nx = dist > 0.001 ? dx / dist : 0;
-  const ny = dist > 0.001 ? dy / dist : 0;
+  let desiredSpeed = Math.min(185, Math.max(14, dist * 0.62));
+  if (obstacle) desiredSpeed = Math.min(desiredSpeed, 70);
   const desiredVx = nx * desiredSpeed;
   const desiredVy = ny * desiredSpeed;
   const response = 1 - Math.exp(-1.5 * dt);
@@ -298,6 +329,7 @@ function manualFlight(dt) {
   const down = input.isDown('KeyS', 'ArrowDown');
   const left = input.isDown('KeyA', 'ArrowLeft');
   const right = input.isDown('KeyD', 'ArrowRight');
+  const boosting = input.isDown('ShiftLeft', 'ShiftRight');
   const turn = (right ? 1 : 0) - (left ? 1 : 0);
   if (turn !== 0 || up || down) {
     if (state.course) state.course = null;
@@ -310,7 +342,8 @@ function manualFlight(dt) {
   else if (down) thrustInput = -0.55;
   if (state.fuel <= 0) thrustInput = 0;
   state.ship.thrust = thrustInput;
-  return { up, down, turn, thrustInput };
+  state.ship.boost = boosting && up && state.fuel > 0 ? 1 : 0;
+  return { up, down, turn, thrustInput, boosting: state.ship.boost > 0 };
 }
 
 function updateFlight(dt) {
@@ -319,13 +352,15 @@ function updateFlight(dt) {
   if (!auto) {
     const thrustInput = state.ship.thrust;
     if (Math.abs(thrustInput) > 0.02 && state.fuel > 0) {
-      const accel = 188;
+      const boosted = manual.boosting;
+      const accel = 188 * (boosted ? 2 : 1);
       state.ship.vx += Math.cos(state.ship.angle) * accel * thrustInput * dt;
       state.ship.vy += Math.sin(state.ship.angle) * accel * thrustInput * dt;
-      const burn = Math.abs(thrustInput) * 1.55;
+      const burn = Math.abs(thrustInput) * 1.55 * (boosted ? 2.2 : 1);
       state.fuel = Math.max(0, state.fuel - burn * dt);
       if (state.fuel === 0) {
         state.ship.thrust = 0;
+        state.ship.boost = 0;
         if (!state.lowFuelWarned) {
           state.lowFuelWarned = true;
           notify(state, 'FUEL EXHAUSTED', 'Momentum only · drift toward a derelict or signal lost', 'danger', 5.4);
@@ -339,7 +374,7 @@ function updateFlight(dt) {
   }
   if (state.fuel < 22 && state.fuel > 0 && !state.lowFuelWarned) {
     state.lowFuelWarned = true;
-    notify(state, 'FUEL RESERVE LOW', 'Find a derelict station or reach Beacon Prime', 'danger', 4.4);
+    notify(state, 'FUEL RESERVE LOW', 'Find a derelict station or return to Beacon Prime', 'danger', 4.4);
     audio.warn();
   }
   if (state.fuel > 34) state.lowFuelWarned = false;
@@ -374,11 +409,22 @@ function updateFlight(dt) {
     state.ship.vy = -Math.abs(state.ship.vy) * 0.24;
   }
 
+  const hit = checkAsteroidCollisions(state);
+  if (hit) {
+    audio.warn();
+    if (state.mode !== 'playing') {
+      audio.loss();
+      audio.setEngine(0);
+      return;
+    }
+  }
+
   if (state.ship.thrust > 0.08 && state.fuel > 0) {
     state.trailTimer += dt;
-    while (state.trailTimer > 0.035) {
+    const interval = state.ship.boost > 0 ? 0.022 : 0.035;
+    while (state.trailTimer > interval) {
       emitTrail(state);
-      state.trailTimer -= 0.035;
+      state.trailTimer -= interval;
     }
   }
   updateCamera(dt);

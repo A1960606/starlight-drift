@@ -2,7 +2,7 @@
 // No images, fonts, or network assets: every star, planet, panel, and glyph is canvas.
 
 import { clamp, mod, TAU } from './rng.js';
-import { canDock, fmtNumber, fmtTime, getObjective, nearestContact, GOAL_RESOURCES } from './state.js';
+import { canDock, dockableNow, fmtNumber, fmtTime, getObjective, gradeComment, nearestContact, GOAL_RESOURCES } from './state.js';
 
 export const VIEW_W = 1280;
 export const VIEW_H = 800;
@@ -146,6 +146,126 @@ function hexA(hex, alpha) {
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
 }
 
+// Keep these in lockstep with hudHit() in main.js. Labels are never allowed to
+// sit underneath the HUD; 8 px of breathing room is added around every panel.
+const HUD_RECTS = [
+  { x: 24, y: 20, w: 356, h: 238 },
+  { x: 934, y: 20, w: 322, h: 190 },
+  { x: 934, y: 218, w: 322, h: 126 },
+  { x: 24, y: 566, w: 500, h: 210 },
+  { x: 450, y: 766, w: 500, h: 22 },
+];
+const LABEL_MARGIN = 8;
+let labelFrame = null;
+
+function rectsOverlap(a, b, pad = 0) {
+  return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+}
+
+function beginLabelFrame(state) {
+  const blockers = HUD_RECTS.map((r) => ({ ...r }));
+  if (state.notification && state.time <= state.notification.until) {
+    blockers.push({ x: 408, y: 20, w: 482, h: 54 });
+  }
+  labelFrame = { placed: [], blockers, state };
+}
+
+function labelBlocked(rect, pad = LABEL_MARGIN) {
+  if (!labelFrame) return false;
+  for (const blocker of labelFrame.blockers) {
+    if (rectsOverlap(rect, blocker, pad)) return true;
+  }
+  return false;
+}
+
+function labelOverlapsPlaced(rect) {
+  if (!labelFrame) return false;
+  for (const other of labelFrame.placed) {
+    if (rectsOverlap(rect, other, 4)) return true;
+  }
+  return false;
+}
+
+function clampLabel(rect) {
+  return {
+    x: clamp(rect.x, LABEL_MARGIN, VIEW_W - rect.w - LABEL_MARGIN),
+    y: clamp(rect.y, LABEL_MARGIN, VIEW_H - rect.h - LABEL_MARGIN),
+    w: rect.w,
+    h: rect.h,
+  };
+}
+
+/**
+ * Place a nameplate around an anchor. Preferred position first, then above /
+ * below / left / right, then a small local scan. Returns null only if there is
+ * genuinely no visible space left in the viewport.
+ */
+function placeLabel(anchorX, anchorY, width, height, preferred, radius = 0, gap = 24) {
+  const candidates = [];
+  const add = (x, y) => candidates.push(clampLabel({ x, y, w: width, h: height }));
+  add(preferred.x, preferred.y);
+  add(anchorX - width / 2, anchorY - radius - gap - height);
+  add(anchorX - width / 2, anchorY + radius + gap);
+  add(anchorX - radius - gap - width, anchorY - height / 2);
+  add(anchorX + radius + gap, anchorY - height / 2);
+  // A few wider offsets handle crowded multi-label corners.
+  add(anchorX - width / 2, anchorY - radius - gap * 2 - height);
+  add(anchorX - width / 2, anchorY + radius + gap * 2);
+  add(anchorX - radius - gap * 2 - width, anchorY - height / 2);
+  add(anchorX + radius + gap * 2, anchorY - height / 2);
+
+  let best = null;
+  let bestScore = Infinity;
+  for (const rect of candidates) {
+    if (!labelBlocked(rect) && !labelOverlapsPlaced(rect)) {
+      labelFrame?.placed.push(rect);
+      return rect;
+    }
+    const hudPenalty = labelFrame?.blockers.reduce((sum, b) => (rectsOverlap(rect, b, LABEL_MARGIN) ? sum + 1 : sum), 0) ?? 0;
+    const labelPenalty = labelFrame?.placed.reduce((sum, b) => (rectsOverlap(rect, b, 4) ? sum + 1 : sum), 0) ?? 0;
+    const score = hudPenalty * 100 + labelPenalty * 20 + Math.hypot(rect.x - preferred.x, rect.y - preferred.y);
+    if (score < bestScore) {
+      bestScore = score;
+      best = rect;
+    }
+  }
+  // Last resort: keep the label inside the viewport, prioritizing HUD safety.
+  if (best) {
+    labelFrame?.placed.push(best);
+    return best;
+  }
+  return null;
+}
+
+function drawLabelConnector(ctx, fromX, fromY, rect, accent) {
+  const cx = clamp(fromX, rect.x, rect.x + rect.w);
+  const cy = clamp(fromY, rect.y, rect.y + rect.h);
+  let tx = cx;
+  let ty = cy;
+  if (fromY < rect.y) {
+    ty = rect.y;
+  } else if (fromY > rect.y + rect.h) {
+    ty = rect.y + rect.h;
+  } else if (fromX < rect.x) {
+    tx = rect.x;
+  } else {
+    tx = rect.x + rect.w;
+  }
+  ctx.save();
+  ctx.strokeStyle = hexA(accent, 0.34);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(fromX, fromY);
+  ctx.lineTo(tx, ty);
+  ctx.stroke();
+  ctx.fillStyle = hexA(accent, 0.7);
+  ctx.beginPath();
+  ctx.arc(tx, ty, 1.6, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+
 function drawBackground(ctx, state) {
   const cam = state.camera;
   const t = state.time;
@@ -188,18 +308,21 @@ function drawBackground(ctx, state) {
   }
   ctx.restore();
 
-  // A faint galactic band anchors the map.
+  // A faint galactic band anchors the map. An elliptical radial falloff keeps
+  // every edge soft, including where the band leaves the viewport.
   ctx.save();
   ctx.translate(VIEW_W * 0.5, VIEW_H * 0.43);
   ctx.rotate(-0.35);
-  const band = ctx.createLinearGradient(-600, 0, 600, 0);
-  band.addColorStop(0, 'rgba(74, 107, 177, 0)');
-  band.addColorStop(0.35, 'rgba(92, 133, 203, 0.035)');
-  band.addColorStop(0.56, 'rgba(184, 167, 255, 0.075)');
-  band.addColorStop(0.72, 'rgba(92, 133, 203, 0.035)');
+  ctx.scale(1, 0.27);
+  const band = ctx.createRadialGradient(0, 0, 0, 0, 0, 640);
+  band.addColorStop(0, 'rgba(184, 167, 255, 0.075)');
+  band.addColorStop(0.42, 'rgba(92, 133, 203, 0.045)');
+  band.addColorStop(0.72, 'rgba(74, 107, 177, 0.018)');
   band.addColorStop(1, 'rgba(74, 107, 177, 0)');
   ctx.fillStyle = band;
-  ctx.fillRect(-620, -170, 1240, 340);
+  ctx.beginPath();
+  ctx.arc(0, 0, 640, 0, TAU);
+  ctx.fill();
   ctx.restore();
 
   for (const layer of state.world.stars) {
@@ -370,24 +493,28 @@ function drawStation(ctx, state, station) {
   ctx.arc(-10, 7, 2, 0, TAU);
   ctx.fill();
   ctx.restore();
+  ctx.restore();
 
-  // Derelict designation plaque.
+  // Derelict designation plaque. Laid out in screen space so it can dodge the
+  // HUD and every other nameplate in the frame. Skipped when the station is
+  // mostly off-canvas — clamping the plaque back would land it on the HUD.
+  if (p.x < -40 || p.x > VIEW_W + 40 || p.y < -40 || p.y > VIEW_H + 40) return;
   const w = 174;
   const h = 41;
-  const lx = clamp(p.x - w / 2, 12, VIEW_W - w - 12);
-  const ly = p.y + 48;
-  drawPanel(ctx, lx, ly, w, h, { r: 7, fill: 'rgba(3, 10, 19, 0.78)', stroke: 'rgba(102, 201, 178, 0.22)', brackets: false });
+  const rect = placeLabel(p.x, p.y, w, h, { x: p.x - w / 2, y: p.y + 48 }, 30, 20);
+  if (!rect) return;
+  drawLabelConnector(ctx, p.x, p.y + 30, rect, C.teal);
+  drawPanel(ctx, rect.x, rect.y, w, h, { r: 7, fill: 'rgba(3, 10, 19, 0.82)', stroke: 'rgba(102, 201, 178, 0.28)', brackets: false });
   setFont(ctx, 10.5, 700, MONO);
   ctx.fillStyle = C.teal;
-  ctx.fillText(station.name.toUpperCase(), lx + 10, ly + 15);
+  ctx.fillText(station.name.toUpperCase(), rect.x + 10, rect.y + 15);
   setFont(ctx, 8.5, 500, MONO);
   ctx.fillStyle = C.mute;
-  ctx.fillText(`${station.code}  ·  DERELICT FUEL CACHE`, lx + 10, ly + 29);
+  ctx.fillText(`${station.code}  ·  DERELICT FUEL CACHE`, rect.x + 10, rect.y + 29);
   ctx.fillStyle = C.teal;
   ctx.beginPath();
-  ctx.arc(lx + w - 12, ly + 13, 2.2, 0, TAU);
+  ctx.arc(rect.x + w - 12, rect.y + 13, 2.2, 0, TAU);
   ctx.fill();
-  ctx.restore();
 }
 
 function drawPlanetRing(ctx, planet, front) {
@@ -664,50 +791,54 @@ function drawPlanetSprite(ctx, state, planet, sx, sy, options = {}) {
 function drawPlanetLabel(ctx, state, planet, sx, sy, scale = 1) {
   const r = planet.radius * scale;
   const remaining = planet.remaining ?? planet.amount;
-  const width = 220;
+  // Skip labels for worlds whose anchor is well outside the viewport — clamping
+  // those back on-screen would park them on top of the HUD panels.
+  const margin = r + 40;
+  if (sx < -margin || sx > VIEW_W + margin || sy < -margin || sy > VIEW_H + margin) return;
+  const width = 216;
   const height = 47;
-  const below = sy + r + 34 + height < VIEW_H - 6;
-  const ly = below ? sy + r + 34 : sy - r - 34 - height;
-  const lx = clamp(sx - width / 2, 14, VIEW_W - width - 14);
-  if (ly < 8 || ly + height > VIEW_H - 8) return;
+  const preferred = { x: sx - width / 2, y: sy + r + 26 };
+  const rect = placeLabel(sx, sy, width, height, preferred, r, 26);
+  if (!rect) return;
   const dep = remaining <= 0;
-  const accent = dep ? C.mute : planet.accent;
+  const home = planet.id === 'beacon';
+  const accent = home ? C.teal : dep ? C.mute : planet.accent;
+  const dx = rect.x + rect.w / 2 - sx;
+  const dy = rect.y + rect.h / 2 - sy;
+  const d = Math.max(1, Math.hypot(dx, dy));
+  drawLabelConnector(ctx, sx + (dx / d) * (r + 4), sy + (dy / d) * (r + 4), rect, accent);
   ctx.save();
-  ctx.strokeStyle = hexA(accent, 0.26);
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(sx, below ? sy + r + 4 : sy - r - 4);
-  ctx.lineTo(sx, below ? ly : ly + height);
-  ctx.stroke();
-  drawPanel(ctx, lx, ly, width, height, {
+  drawPanel(ctx, rect.x, rect.y, width, height, {
     r: 7,
-    fill: 'rgba(3, 10, 22, 0.82)',
-    stroke: hexA(accent, 0.28),
+    fill: 'rgba(3, 10, 22, 0.84)',
+    stroke: hexA(accent, 0.34),
     brackets: false,
   });
   ctx.fillStyle = accent;
   ctx.beginPath();
-  ctx.moveTo(lx + 12, ly + 12);
-  ctx.lineTo(lx + 18, ly + 15);
-  ctx.lineTo(lx + 12, ly + 18);
-  ctx.lineTo(lx + 6, ly + 15);
+  ctx.moveTo(rect.x + 12, rect.y + 12);
+  ctx.lineTo(rect.x + 18, rect.y + 15);
+  ctx.lineTo(rect.x + 12, rect.y + 18);
+  ctx.lineTo(rect.x + 6, rect.y + 15);
   ctx.closePath();
   ctx.fill();
   setFont(ctx, 10, 700, MONO);
-  ctx.fillStyle = dep ? C.mute : C.ink;
-  trackedText(ctx, planet.name.toUpperCase(), lx + 26, ly + 18, 0.8);
+  ctx.fillStyle = home || !dep ? C.ink : C.mute;
+  trackedText(ctx, planet.name.toUpperCase(), rect.x + 26, rect.y + 18, 0.8);
   setFont(ctx, 8.5, 500, MONO);
-  ctx.fillStyle = C.mute;
-  ctx.fillText(dep ? 'DEPOSIT RECOVERED' : planet.resource.toUpperCase(), lx + 26, ly + 33);
-  setFont(ctx, 9.5, 700, MONO);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = accent;
-  ctx.fillText(dep ? '0 u' : `${remaining} u`, lx + width - 12, ly + 33);
-  ctx.textAlign = 'left';
+  ctx.fillStyle = home ? C.teal : C.mute;
+  ctx.fillText(home ? 'HOME PORT' : dep ? 'DEPOSIT RECOVERED' : planet.resource.toUpperCase(), rect.x + 26, rect.y + 33);
+  if (!home) {
+    setFont(ctx, 9.5, 700, MONO);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = accent;
+    ctx.fillText(dep ? '0 u' : `${remaining} u`, rect.x + width - 12, rect.y + 33);
+    ctx.textAlign = 'left';
+  }
   if (planet.visited) {
     ctx.fillStyle = C.teal;
     ctx.beginPath();
-    ctx.arc(lx + width - 12, ly + 13, 2.2, 0, TAU);
+    ctx.arc(rect.x + width - 12, rect.y + 13, 2.2, 0, TAU);
     ctx.fill();
   }
   ctx.restore();
@@ -721,39 +852,89 @@ function drawCourse(ctx, state) {
     ? [...state.planets, ...state.stations].find((x) => x.id === state.course.id)
     : null;
   const radius = (target?.radius ?? 0) + (state.course.kind === 'planet' ? 26 : 18);
+  const dx = dest.x - ship.x;
+  const dy = dest.y - ship.y;
+  const dist = Math.hypot(dx, dy);
+  const nx = dist > 0.01 ? dx / dist : 1;
+  const ny = dist > 0.01 ? dy / dist : 0;
+  const onScreen = dest.x > 20 && dest.x < VIEW_W - 20 && dest.y > 20 && dest.y < VIEW_H - 20;
+  const endX = onScreen && radius > 0 ? dest.x - nx * (radius + 3) : dest.x;
+  const endY = onScreen && radius > 0 ? dest.y - ny * (radius + 3) : dest.y;
+  const lineLen = Math.max(1, Math.hypot(endX - ship.x, endY - ship.y));
+
   ctx.save();
-  const grad = ctx.createLinearGradient(ship.x, ship.y, dest.x, dest.y);
-  grad.addColorStop(0, 'rgba(110, 247, 255, 0.02)');
-  grad.addColorStop(0.6, 'rgba(110, 247, 255, 0.25)');
-  grad.addColorStop(1, 'rgba(255, 211, 122, 0.7)');
+  // A wide, low-alpha underglow makes the route read as a light bridge rather
+  // than a hairline. The core is a cyan-to-gold gradient with animated dashes.
+  const grad = ctx.createLinearGradient(ship.x, ship.y, endX, endY);
+  grad.addColorStop(0, 'rgba(110, 247, 255, 0.25)');
+  grad.addColorStop(0.35, 'rgba(104, 242, 255, 0.58)');
+  grad.addColorStop(0.72, 'rgba(171, 240, 220, 0.78)');
+  grad.addColorStop(1, 'rgba(255, 211, 122, 0.96)');
   ctx.strokeStyle = grad;
-  ctx.lineWidth = 1.2;
-  ctx.setLineDash([3, 9]);
-  ctx.lineDashOffset = -state.time * 24;
+  ctx.lineWidth = 7;
+  ctx.globalAlpha = 0.14;
+  ctx.shadowColor = 'rgba(86, 234, 255, 0.75)';
+  ctx.shadowBlur = 18;
   ctx.beginPath();
   ctx.moveTo(ship.x, ship.y);
-  ctx.lineTo(dest.x, dest.y);
+  ctx.lineTo(endX, endY);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2.5;
+  ctx.shadowBlur = 9;
+  ctx.beginPath();
+  ctx.moveTo(ship.x, ship.y);
+  ctx.lineTo(endX, endY);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255, 255, 245, 0.82)';
+  ctx.lineWidth = 0.9;
+  ctx.setLineDash([4, 14]);
+  ctx.lineDashOffset = -state.time * 34;
+  ctx.beginPath();
+  ctx.moveTo(ship.x, ship.y);
+  ctx.lineTo(endX, endY);
   ctx.stroke();
   ctx.setLineDash([]);
-  if (radius > 0) {
-    ctx.strokeStyle = 'rgba(255, 211, 122, 0.52)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([6, 8]);
-    ctx.lineDashOffset = state.time * 10;
+
+  // A courier light runs the lane toward the lock ring.
+  const pulseT = ((state.time * 0.17) % 1.1);
+  if (pulseT <= 1) {
+    const px = ship.x + (endX - ship.x) * pulseT;
+    const py = ship.y + (endY - ship.y) * pulseT;
+    const dot = ctx.createRadialGradient(px, py, 0, px, py, 13);
+    dot.addColorStop(0, 'rgba(255, 255, 246, 0.98)');
+    dot.addColorStop(0.18, 'rgba(255, 220, 139, 0.88)');
+    dot.addColorStop(0.52, 'rgba(99, 242, 255, 0.32)');
+    dot.addColorStop(1, 'rgba(99, 242, 255, 0)');
+    ctx.fillStyle = dot;
+    ctx.fillRect(px - 13, py - 13, 26, 26);
+    ctx.fillStyle = '#fff8de';
     ctx.beginPath();
-    ctx.arc(dest.x, dest.y, radius, 0, TAU);
+    ctx.arc(px, py, 2.1, 0, TAU);
+    ctx.fill();
+  }
+
+  if (radius > 0) {
+    const pulse = 0.5 + 0.5 * Math.sin(state.time * 2.6);
+    ctx.strokeStyle = `rgba(255, 211, 122, ${0.4 + pulse * 0.35})`;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([9, 9]);
+    ctx.lineDashOffset = state.time * 14;
+    ctx.beginPath();
+    ctx.arc(dest.x, dest.y, radius + 2 + pulse * 3, 0, TAU);
     ctx.stroke();
     ctx.setLineDash([]);
     for (let i = 0; i < 4; i++) {
       const a = (i / 4) * TAU + Math.PI / 4;
-      const rr = radius + 8;
+      const rr = radius + 10 + pulse * 4;
       ctx.beginPath();
       ctx.moveTo(dest.x + Math.cos(a) * rr, dest.y + Math.sin(a) * rr);
-      ctx.lineTo(dest.x + Math.cos(a + 0.2) * (rr + 8), dest.y + Math.sin(a + 0.2) * (rr + 8));
+      ctx.lineTo(dest.x + Math.cos(a + 0.22) * (rr + 9), dest.y + Math.sin(a + 0.22) * (rr + 9));
       ctx.stroke();
     }
   } else {
-    ctx.strokeStyle = 'rgba(255, 211, 122, 0.8)';
+    ctx.strokeStyle = 'rgba(255, 211, 122, 0.85)';
     ctx.beginPath();
     ctx.arc(dest.x, dest.y, 8, 0, TAU);
     ctx.stroke();
@@ -763,6 +944,50 @@ function drawCourse(ctx, state) {
     ctx.moveTo(dest.x, dest.y - 13);
     ctx.lineTo(dest.x, dest.y + 13);
     ctx.stroke();
+  }
+
+  // Off-screen lock: pin a range arrow to the viewport edge.
+  if (!onScreen && lineLen > 1) {
+    const midX = VIEW_W / 2;
+    const midY = VIEW_H / 2;
+    const vx = dest.x - midX;
+    const vy = dest.y - midY;
+    let t = Infinity;
+    if (Math.abs(vx) > 0.001) t = Math.min(t, ((vx > 0 ? VIEW_W - 86 : 86) - midX) / vx);
+    if (Math.abs(vy) > 0.001) t = Math.min(t, ((vy > 0 ? VIEW_H - 86 : 86) - midY) / vy);
+    if (!Number.isFinite(t)) t = 0.4;
+    const ax = midX + vx * t;
+    const ay = midY + vy * t;
+    const ang = Math.atan2(dest.y - midY, dest.x - midX);
+    ctx.save();
+    ctx.translate(ax, ay);
+    ctx.rotate(ang);
+    ctx.fillStyle = 'rgba(255, 211, 122, 0.95)';
+    ctx.shadowColor = C.gold;
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(-7, -7);
+    ctx.lineTo(-3, 0);
+    ctx.lineTo(-7, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    const name = target ? target.name.split(' ')[0].toUpperCase() : 'WAYPOINT';
+    const label = `${name} · ${fmtNumber(Math.round(dist))} KM`;
+    setFont(ctx, 8.5, 700, MONO);
+    const tw = ctx.measureText(label).width;
+    const bw = tw + 24;
+    const bh = 22;
+    const inwardX = Math.cos(ang);
+    const inwardY = Math.sin(ang);
+    const bx = clamp(ax - inwardX * 48 - bw / 2, 16, VIEW_W - bw - 16);
+    const by = clamp(ay - inwardY * 48 - bh / 2, 16, VIEW_H - bh - 16);
+    drawPanel(ctx, bx, by, bw, bh, { r: 11, fill: 'rgba(4, 14, 27, 0.9)', stroke: 'rgba(255, 211, 122, 0.42)', brackets: false });
+    ctx.fillStyle = C.gold;
+    ctx.textAlign = 'center';
+    ctx.fillText(label, bx + bw / 2, by + 15);
+    ctx.textAlign = 'left';
   }
   ctx.restore();
 }
@@ -799,11 +1024,43 @@ function drawEffects(ctx, state) {
   ctx.restore();
 }
 
-function drawShip(ctx, state, scale = 1.1) {
+function drawShip(ctx, state, scale = 1.3) {
   const p = worldToScreen(state, state.ship.x, state.ship.y);
   const t = state.time;
   const thrust = state.ship.thrust;
+  const boost = state.ship.boost > 0 ? 1 : 0;
   ctx.save();
+  // Short velocity vector: a 0.35 s lookahead that makes momentum legible.
+  const vx = state.ship.vx * 0.35;
+  const vy = state.ship.vy * 0.35;
+  const vLen = Math.hypot(vx, vy);
+  if (vLen > 8) {
+    const ux = vx / vLen;
+    const uy = vy / vLen;
+    const startX = p.x + ux * 24;
+    const startY = p.y + uy * 24;
+    const endX = p.x + vx;
+    const endY = p.y + vy;
+    const vg = ctx.createLinearGradient(startX, startY, endX, endY);
+    vg.addColorStop(0, 'rgba(110, 247, 255, 0.5)');
+    vg.addColorStop(0.62, 'rgba(255, 211, 122, 0.3)');
+    vg.addColorStop(1, 'rgba(255, 211, 122, 0)');
+    ctx.strokeStyle = vg;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(255, 226, 158, 0.82)';
+    ctx.beginPath();
+    ctx.moveTo(endX, endY);
+    ctx.lineTo(endX - ux * 7 - uy * 3.2, endY - uy * 7 + ux * 3.2);
+    ctx.lineTo(endX - ux * 7 + uy * 3.2, endY - uy * 7 - ux * 3.2);
+    ctx.closePath();
+    ctx.fill();
+  }
   ctx.translate(p.x, p.y);
   // Target halo.
   ctx.strokeStyle = 'rgba(110, 247, 255, 0.14)';
@@ -811,15 +1068,15 @@ function drawShip(ctx, state, scale = 1.1) {
   ctx.setLineDash([2, 11]);
   ctx.lineDashOffset = -t * 8;
   ctx.beginPath();
-  ctx.arc(0, 0, 39, 0, TAU);
+  ctx.arc(0, 0, 43, 0, TAU);
   ctx.stroke();
   ctx.setLineDash([]);
   const flash = 0.72 + 0.28 * Math.sin(t * 18);
-  ctx.shadowColor = 'rgba(83, 238, 255, 0.75)';
-  ctx.shadowBlur = 24;
-  ctx.fillStyle = 'rgba(83, 238, 255, 0.14)';
+  ctx.shadowColor = boost ? 'rgba(255, 204, 116, 0.95)' : 'rgba(83, 238, 255, 0.75)';
+  ctx.shadowBlur = 24 + boost * 18;
+  ctx.fillStyle = boost ? 'rgba(255, 205, 118, 0.18)' : 'rgba(83, 238, 255, 0.14)';
   ctx.beginPath();
-  ctx.arc(0, 0, 27, 0, TAU);
+  ctx.arc(0, 0, 27 + boost * 3, 0, TAU);
   ctx.fill();
   ctx.shadowBlur = 0;
 
@@ -827,24 +1084,31 @@ function drawShip(ctx, state, scale = 1.1) {
   ctx.scale(scale, scale);
 
   if (thrust > 0.02) {
-    const flame = ctx.createLinearGradient(-14, 0, -40 - flash * 9, 0);
-    flame.addColorStop(0, `rgba(255, 255, 235, ${0.9 * thrust})`);
-    flame.addColorStop(0.25, `rgba(255, 189, 100, ${0.8 * thrust})`);
-    flame.addColorStop(0.62, `rgba(91, 239, 255, ${0.4 * thrust})`);
+    const flameLen = 40 + flash * 9 + boost * 18;
+    const flame = ctx.createLinearGradient(-14, 0, -flameLen, 0);
+    flame.addColorStop(0, `rgba(255, 255, 235, ${0.95 * thrust})`);
+    flame.addColorStop(0.22, `rgba(255, 201, 112, ${0.88 * thrust})`);
+    flame.addColorStop(0.58, `rgba(255, 137, 88, ${(0.5 + boost * 0.2) * thrust})`);
     flame.addColorStop(1, 'rgba(91, 239, 255, 0)');
     ctx.fillStyle = flame;
     ctx.beginPath();
-    ctx.moveTo(-12, -5.5);
-    ctx.quadraticCurveTo(-29 - flash * 7, 0, -12, 5.5);
+    ctx.moveTo(-12, -6.4 - boost * 1.5);
+    ctx.quadraticCurveTo(-27 - flash * 7 - boost * 12, 0, -12, 6.4 + boost * 1.5);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = `rgba(255, 226, 138, ${0.65 * thrust})`;
+    ctx.fillStyle = `rgba(255, 237, 166, ${(0.72 + boost * 0.15) * thrust})`;
     ctx.beginPath();
-    ctx.moveTo(-13, -2);
-    ctx.lineTo(-24 - flash * 4, 0);
-    ctx.lineTo(-13, 2);
+    ctx.moveTo(-13, -2.5);
+    ctx.lineTo(-25 - flash * 4 - boost * 9, 0);
+    ctx.lineTo(-13, 2.5);
     ctx.closePath();
     ctx.fill();
+    if (boost) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${0.7 * thrust})`;
+      ctx.beginPath();
+      ctx.ellipse(-18, 0, 9 + flash * 4, 2.2, 0, 0, TAU);
+      ctx.fill();
+    }
   }
   // Fins and hull.
   const hull = ctx.createLinearGradient(-14, -10, 21, 9);
@@ -902,14 +1166,60 @@ function drawShip(ctx, state, scale = 1.1) {
 
 function drawShipLabel(ctx, state) {
   const p = worldToScreen(state, state.ship.x, state.ship.y);
-  setFont(ctx, 8, 700, MONO);
-  ctx.fillStyle = 'rgba(205, 244, 255, 0.62)';
+  const w = 102;
+  const h = 18;
+  const rect = placeLabel(p.x, p.y, w, h, { x: p.x - w / 2, y: p.y + 48 }, 36, 12);
+  if (!rect) return;
+  ctx.save();
+  roundRectPath(ctx, rect.x, rect.y, w, h, 4);
+  ctx.fillStyle = 'rgba(3, 12, 23, 0.62)';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(110, 247, 255, 0.7)';
+  ctx.beginPath();
+  ctx.arc(rect.x + 8, rect.y + 9, 1.5, 0, TAU);
+  ctx.fill();
+  setFont(ctx, 7.5, 700, MONO);
+  ctx.fillStyle = 'rgba(205, 244, 255, 0.76)';
   ctx.textAlign = 'center';
-  ctx.fillText('SCOUT // KITE', p.x, p.y + 56);
+  ctx.fillText('SCOUT // KITE', rect.x + w / 2 + 4, rect.y + 12);
   ctx.textAlign = 'left';
+  ctx.restore();
+}
+
+function drawDockInvite(ctx, state) {
+  const dock = dockableNow(state);
+  if (!dock) return;
+  const p = worldToScreen(state, state.ship.x, state.ship.y);
+  const target = worldToScreen(state, dock.target.x, dock.target.y);
+  const pulse = 0.5 + 0.5 * Math.sin(state.time * 4.2);
+  ctx.save();
+  ctx.strokeStyle = `rgba(255, 211, 122, ${0.55 + pulse * 0.35})`;
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([4, 5]);
+  ctx.lineDashOffset = -state.time * 18;
+  ctx.beginPath();
+  ctx.arc(target.x, target.y, dock.target.radius + 14 + pulse * 5, 0, TAU);
+  ctx.stroke();
+  ctx.strokeStyle = `rgba(255, 211, 122, ${0.4 + pulse * 0.4})`;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 34 + pulse * 5, 0, TAU);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const w = 92;
+  const h = 24;
+  const bx = clamp(p.x - w / 2, 20, VIEW_W - w - 20);
+  const by = clamp(p.y - 76, 20, VIEW_H - h - 20);
+  drawPanel(ctx, bx, by, w, h, { r: 12, fill: 'rgba(5, 15, 26, 0.92)', stroke: 'rgba(255, 211, 122, 0.68)', brackets: false, shadow: true });
+  setFont(ctx, 9.5, 700, MONO);
+  ctx.fillStyle = C.gold;
+  ctx.textAlign = 'center';
+  ctx.fillText('E — DOCK', bx + w / 2, by + 16);
+  ctx.textAlign = 'left';
+  ctx.restore();
 }
 
 function drawWorldScene(ctx, state) {
+  beginLabelFrame(state);
   drawBackground(ctx, state);
   drawAsteroids(ctx, state);
   for (const station of state.stations) drawStation(ctx, state, station);
@@ -920,8 +1230,9 @@ function drawWorldScene(ctx, state) {
   }
   drawCourse(ctx, state);
   drawEffects(ctx, state);
-  drawShip(ctx, state, 1.1);
+  drawShip(ctx, state, 1.3);
   drawShipLabel(ctx, state);
+  drawDockInvite(ctx, state);
 }
 
 function drawFuelBar(ctx, x, y, w, h, fuel, max) {
@@ -962,6 +1273,46 @@ function drawFuelBar(ctx, x, y, w, h, fuel, max) {
   ctx.restore();
 }
 
+function drawHullBar(ctx, x, y, w, h, hull, max, time) {
+  const ratio = clamp(hull / max, 0, 1);
+  const low = ratio < 0.3;
+  const flash = 0.55 + 0.45 * Math.sin(time * 10);
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, h / 2);
+  ctx.fillStyle = 'rgba(8, 23, 39, 0.96)';
+  ctx.fill();
+  ctx.strokeStyle = low ? `rgba(255, 111, 127, ${0.3 + flash * 0.5})` : 'rgba(145, 218, 245, 0.19)';
+  ctx.lineWidth = low ? 1.3 : 1;
+  ctx.stroke();
+  const fill = ctx.createLinearGradient(x, y, x + w, y);
+  if (low) {
+    fill.addColorStop(0, `rgba(255, 84, 101, ${0.65 + flash * 0.35})`);
+    fill.addColorStop(0.6, `rgba(255, 137, 91, ${0.75 + flash * 0.25})`);
+    fill.addColorStop(1, `rgba(255, 185, 107, ${0.8 + flash * 0.2})`);
+  } else {
+    fill.addColorStop(0, '#7bf0d0');
+    fill.addColorStop(0.58, '#65e8ff');
+    fill.addColorStop(1, '#ffd37a');
+  }
+  if (ratio > 0) {
+    roundRectPath(ctx, x + 2, y + 2, Math.max(3, (w - 4) * ratio), h - 4, (h - 4) / 2);
+    ctx.fillStyle = fill;
+    ctx.shadowColor = low ? C.coral : C.teal;
+    ctx.shadowBlur = low ? 14 * flash : 8;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  for (let i = 1; i < 10; i++) {
+    const xx = x + (w / 10) * i;
+    ctx.strokeStyle = 'rgba(2, 12, 24, 0.38)';
+    ctx.beginPath();
+    ctx.moveTo(xx, y + 1);
+    ctx.lineTo(xx, y + h - 1);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawStatusHud(ctx, state) {
   const x = 24;
   const y = 20;
@@ -986,35 +1337,48 @@ function drawStatusHud(ctx, state) {
 
   setFont(ctx, 8.5, 700, MONO);
   ctx.fillStyle = C.mute;
-  trackedText(ctx, 'FUEL CELLS', x + 19, y + 48, 1);
-  setFont(ctx, 12, 700, MONO);
+  trackedText(ctx, 'FUEL CELLS', x + 19, y + 45, 1);
+  setFont(ctx, 11, 700, MONO);
   ctx.fillStyle = state.fuel < 24 ? C.coral : C.ink;
   ctx.textAlign = 'right';
-  ctx.fillText(`${Math.round(state.fuel)} / ${state.maxFuel}`, x + w - 19, y + 48);
+  ctx.fillText(`${Math.round(state.fuel)} / ${state.maxFuel}`, x + w - 19, y + 45);
   ctx.textAlign = 'left';
-  drawFuelBar(ctx, x + 19, y + 55, w - 38, 14, state.fuel, state.maxFuel);
+  drawFuelBar(ctx, x + 19, y + 51, w - 38, 11, state.fuel, state.maxFuel);
+
+  const hullLow = state.hull < 30;
+  const hullFlash = 0.55 + 0.45 * Math.sin(state.time * 10);
+  setFont(ctx, 8.5, 700, MONO);
+  ctx.fillStyle = hullLow ? `rgba(255, 119, 131, ${0.55 + hullFlash * 0.45})` : C.mute;
+  trackedText(ctx, hullLow ? 'HULL CRITICAL' : 'HULL INTEGRITY', x + 19, y + 77, 1);
+  setFont(ctx, 11, 700, MONO);
+  ctx.fillStyle = hullLow ? C.coral : C.ink;
+  ctx.textAlign = 'right';
+  ctx.fillText(`${Math.round(state.hull)} / ${state.maxHull}`, x + w - 19, y + 77);
+  ctx.textAlign = 'left';
+  drawHullBar(ctx, x + 19, y + 83, w - 38, 11, state.hull, state.maxHull, state.time);
 
   const metrics = [
     { label: 'CARGO', value: `${Math.round(state.cargo)}`, suffix: 'u', color: C.gold, x: x + 19, w: 100 },
-    { label: 'CREDITS', value: fmtNumber(state.credits), suffix: 'cr', color: C.ink, x: x + 130, w: 116 },
-    { label: 'WORLDS', value: `${state.visited.size}/6`, suffix: '', color: C.teal, x: x + 260, w: 78 },
+    { label: 'SALVAGE', value: fmtNumber(state.credits), suffix: 'cr', color: C.ink, x: x + 126, w: 126 },
+    { label: 'WORLDS', value: `${state.visited.size}/6`, suffix: '', color: C.teal, x: x + 262, w: 76 },
   ];
   for (const m of metrics) {
     setFont(ctx, 8, 700, MONO);
     ctx.fillStyle = C.mute;
-    trackedText(ctx, m.label, m.x, y + 92, 0.8);
-    setFont(ctx, m.label === 'CREDITS' ? 23 : 26, 700, MONO);
+    trackedText(ctx, m.label, m.x, y + 111, 0.8);
+    setFont(ctx, m.label === 'SALVAGE' ? 21 : 24, 700, MONO);
     ctx.fillStyle = m.color;
-    ctx.fillText(m.value, m.x, y + 118);
+    ctx.fillText(m.value, m.x, y + 134);
+    const valueWidth = ctx.measureText(m.value).width;
     if (m.suffix) {
-      setFont(ctx, 9, 500, MONO);
+      setFont(ctx, 8.5, 500, MONO);
       ctx.fillStyle = C.mute;
-      ctx.fillText(m.suffix, m.x + ctx.measureText(m.value).width + 4, y + 118);
+      ctx.fillText(m.suffix, m.x + valueWidth + 4, y + 134);
     }
   }
   for (let i = 0; i < 6; i++) {
-    const dotX = x + 280 + i * 9;
-    const dotY = y + 132;
+    const dotX = x + 282 + i * 9;
+    const dotY = y + 143;
     ctx.fillStyle = i < state.visited.size ? C.teal : 'rgba(108, 145, 168, 0.24)';
     ctx.beginPath();
     ctx.arc(dotX, dotY, 2.1, 0, TAU);
@@ -1024,26 +1388,26 @@ function drawStatusHud(ctx, state) {
   ctx.strokeStyle = 'rgba(112, 208, 242, 0.16)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(x + 19, y + 142);
-  ctx.lineTo(x + w - 19, y + 142);
+  ctx.moveTo(x + 19, y + 151);
+  ctx.lineTo(x + w - 19, y + 151);
   ctx.stroke();
 
   const objective = getObjective(state);
   setFont(ctx, 8, 700, MONO);
   ctx.fillStyle = objective.ready ? C.gold : C.cyan;
-  trackedText(ctx, objective.ready ? 'DIRECTIVE // FINAL' : 'ACTIVE DIRECTIVE', x + 19, y + 161, 1.2);
+  trackedText(ctx, objective.ready ? 'DIRECTIVE // FINAL' : 'ACTIVE DIRECTIVE', x + 19, y + 169, 1.2);
   setFont(ctx, 13.5, 700, BODY);
   ctx.fillStyle = objective.ready ? C.gold : C.ink;
-  ctx.fillText(fitText(ctx, objective.label, w - 38), x + 19, y + 181);
+  ctx.fillText(fitText(ctx, objective.label, w - 38), x + 19, y + 188);
   setFont(ctx, 9.5, 500, MONO);
   ctx.fillStyle = C.soft;
-  ctx.fillText(fitText(ctx, objective.detail, w - 38), x + 19, y + 199);
+  ctx.fillText(fitText(ctx, objective.detail, w - 38), x + 19, y + 205);
   setFont(ctx, 8, 500, MONO);
   ctx.fillStyle = C.dim;
-  ctx.fillText(`T+ ${fmtTime(state.time)}   ·   GOAL ${GOAL_RESOURCES} u`, x + 19, y + 219);
+  ctx.fillText(`T+ ${fmtTime(state.time)}   ·   GOAL ${GOAL_RESOURCES} u`, x + 19, y + 226);
   ctx.fillStyle = state.muted ? C.coral : C.teal;
   ctx.textAlign = 'right';
-  ctx.fillText(state.muted ? 'AUDIO OFF' : 'AUDIO ON', x + w - 19, y + 219);
+  ctx.fillText(state.muted ? 'AUDIO OFF' : 'AUDIO ON', x + w - 19, y + 226);
   ctx.textAlign = 'left';
 }
 
@@ -1113,6 +1477,7 @@ function drawMinimap(ctx, state) {
     ctx.fillStyle = 'rgba(111, 240, 200, 0.8)';
     ctx.fillRect(mx(station.x) - 2, my(station.y) - 2, 4, 4);
   }
+  const labelRects = [];
   for (const planet of state.planets) {
     const px = mx(planet.x);
     const py = my(planet.y);
@@ -1133,11 +1498,37 @@ function drawMinimap(ctx, state) {
       ctx.arc(px, py, 5.6, 0, TAU);
       ctx.stroke();
     }
-    setFont(ctx, 6.5, 700, MONO);
-    ctx.fillStyle = 'rgba(196, 231, 247, 0.7)';
-    ctx.textAlign = 'center';
-    ctx.fillText(planet.name.split(' ')[0].slice(0, 4).toUpperCase(), px, py + 11);
-    ctx.textAlign = 'left';
+    const shortName = planet.name.split(' ')[0].toUpperCase();
+    setFont(ctx, 6.2, 700, MONO);
+    const tw = ctx.measureText(shortName).width;
+    const candidates = [
+      { x: px + 7, y: py - 4, w: tw, h: 8 },
+      { x: px - tw - 7, y: py - 4, w: tw, h: 8 },
+      { x: px - tw / 2, y: py + 7, w: tw, h: 8 },
+      { x: px - tw / 2, y: py - 14, w: tw, h: 8 },
+    ];
+    let labelRect = null;
+    for (const cand of candidates) {
+      if (cand.x < map.x + 2 || cand.x + cand.w > map.x + map.w - 2 || cand.y < map.y + 2 || cand.y + cand.h > map.y + map.h - 2) continue;
+      if (labelRects.some((r) => rectsOverlap(cand, r, 2))) continue;
+      labelRect = cand;
+      break;
+    }
+    if (labelRect) {
+      labelRects.push(labelRect);
+      const lx = clamp(px, labelRect.x, labelRect.x + labelRect.w);
+      const ly = clamp(py, labelRect.y, labelRect.y + labelRect.h);
+      ctx.strokeStyle = 'rgba(196, 231, 247, 0.22)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(lx, ly);
+      ctx.stroke();
+      ctx.fillStyle = planet.remaining > 0 ? 'rgba(214, 242, 252, 0.82)' : 'rgba(140, 169, 188, 0.7)';
+      ctx.textAlign = 'center';
+      ctx.fillText(shortName, labelRect.x + labelRect.w / 2, labelRect.y + 6.4);
+      ctx.textAlign = 'left';
+    }
   }
   // Ship marker.
   const sx = mx(state.ship.x);
@@ -1158,12 +1549,14 @@ function drawMinimap(ctx, state) {
   ctx.beginPath();
   ctx.arc(sx, sy, 7, 0, TAU);
   ctx.stroke();
-  setFont(ctx, 7, 500, MONO);
-  ctx.fillStyle = C.mute;
-  ctx.fillText('BEACON PRIME // HOME', x + 18, y + h - 8);
+  setFont(ctx, 6.8, 700, MONO);
+  ctx.fillStyle = 'rgba(111, 240, 200, 0.86)';
+  ctx.fillRect(x + 18, y + h - 13, 4.5, 4.5);
+  ctx.fillStyle = 'rgba(158, 208, 218, 0.8)';
+  ctx.fillText('WRECK = FUEL + HULL', x + 28, y + h - 8);
   ctx.textAlign = 'right';
-  ctx.fillStyle = C.dim;
-  ctx.fillText(`${Math.round(state.ship.x)}, ${Math.round(state.ship.y)}`, x + w - 18, y + h - 8);
+  ctx.fillStyle = C.mute;
+  ctx.fillText('BEACON // HOME', x + w - 18, y + h - 8);
   ctx.textAlign = 'left';
 }
 
@@ -1215,13 +1608,24 @@ function drawTargetCard(ctx, state) {
   ctx.fillRect(barX, barY, barW, 4);
   ctx.fillStyle = kind === 'station' ? C.teal : C.gold;
   ctx.fillRect(barX, barY, barW * clamp(progress, 0, 1), 4);
+  const dockNow = dockableNow(state);
+  const dockTarget = dockNow && dockNow.target.id === target.id;
   setFont(ctx, 8, 700, MONO);
-  ctx.fillStyle = C.gold;
-  ctx.textAlign = 'right';
-  ctx.fillText(kind === 'station' ? 'FUEL' : 'HOLD', x + w - 16, y + 110);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = C.dim;
-  ctx.fillText('E TO DOCK', x + 16, y + 110);
+  if (dockTarget) {
+    ctx.fillStyle = C.gold;
+    ctx.fillText('E TO DOCK', x + 16, y + 110);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = C.soft;
+    ctx.fillText(`RANGE ${fmtNumber(d)} KM`, x + w - 16, y + 110);
+    ctx.textAlign = 'left';
+  } else {
+    ctx.fillStyle = C.soft;
+    ctx.fillText(state.course ? `RANGE ${fmtNumber(d)} KM  ·  AUTOPILOT READY` : `RANGE ${fmtNumber(d)} KM  ·  CLICK TO PLOT`, x + 16, y + 110);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = C.gold;
+    ctx.fillText(kind === 'station' ? 'FUEL' : 'ARCHIVE', x + w - 16, y + 110);
+    ctx.textAlign = 'left';
+  }
 }
 
 function drawLog(ctx, state) {
@@ -1324,32 +1728,9 @@ function drawFooter(ctx, state) {
   setFont(ctx, 8, 500, MONO);
   ctx.fillStyle = 'rgba(130, 179, 202, 0.75)';
   ctx.textAlign = 'center';
-  ctx.fillText('WASD FLY  ·  E DOCK  ·  CLICK COURSE  ·  P PAUSE  ·  M MUTE  ·  R RESTART', 700, y - 1);
+  ctx.fillText('WASD FLY  ·  SHIFT BOOST  ·  CLICK COURSE  ·  E DOCK  ·  P PAUSE  ·  M MUTE  ·  R RESTART', 700, y - 1);
   ctx.textAlign = 'left';
   ctx.restore();
-}
-
-function drawDockPrompt(ctx, state) {
-  if (state.mode !== 'playing') return;
-  const near = nearestContact(state);
-  if (!near || !canDock(state, near.kind, near.target)) return;
-  const label = near.kind === 'station' ? `E  REFUEL AT ${near.target.name.toUpperCase()}` : `E  DOCK AT ${near.target.name.toUpperCase()}`;
-  const x = 500;
-  const y = 618;
-  const w = 400;
-  drawPanel(ctx, x, y, w, 40, {
-    r: 20,
-    fill: 'rgba(4, 17, 30, 0.9)',
-    stroke: 'rgba(255, 211, 122, 0.42)',
-    accent: C.gold,
-    brackets: false,
-    shadow: true,
-  });
-  setFont(ctx, 9, 700, MONO);
-  ctx.fillStyle = C.gold;
-  ctx.textAlign = 'center';
-  ctx.fillText(label, x + w / 2, y + 25);
-  ctx.textAlign = 'left';
 }
 
 function drawHud(ctx, state) {
@@ -1358,7 +1739,6 @@ function drawHud(ctx, state) {
   drawTargetCard(ctx, state);
   drawNotification(ctx, state);
   drawLog(ctx, state);
-  drawDockPrompt(ctx, state);
   drawFooter(ctx, state);
 }
 
@@ -1409,43 +1789,56 @@ function drawTitle(ctx, state) {
 
   // Hero world: Ember Reef enlarged to anchor the right half of the title.
   const ember = state.world.planets.find((p) => p.id === 'ember');
-  drawPlanetSprite(ctx, state, ember, 1018, 326, { scale: 2.08, label: false });
+  drawPlanetSprite(ctx, state, ember, 1032, 318, { scale: 2.08, label: false });
 
-  // Distant second world and a derelict silhouette.
+  // Two quieter worlds give the title depth without competing with the CTA.
+  const tide = state.world.planets.find((p) => p.id === 'tide');
+  ctx.save();
+  ctx.globalAlpha = 0.34;
+  drawPlanetSprite(ctx, state, tide, 790, 148, { scale: 0.38, label: false });
+  ctx.restore();
   const frost = state.world.planets.find((p) => p.id === 'frost');
   ctx.save();
-  ctx.globalAlpha = 0.6;
-  drawPlanetSprite(ctx, state, frost, 1170, 645, { scale: 0.62, label: false });
-  ctx.restore();
-  const anchor = state.stations[1];
-  ctx.save();
-  ctx.globalAlpha = 0.36;
-  drawStation(ctx, { ...state, time: state.time }, { ...anchor, x: 510, y: 654 });
+  ctx.globalAlpha = 0.58;
+  drawPlanetSprite(ctx, state, frost, 1178, 658, { scale: 0.62, label: false });
   ctx.restore();
 
-  const shipP = worldToScreen(state, state.ship.x, state.ship.y);
-  drawShip(ctx, { ...state, ship: { ...state.ship, x: state.camera.x + shipP.x - VIEW_W / 2, y: state.camera.y + shipP.y - VIEW_H / 2 } }, 1.55);
-  // Engine wake for the title ship.
+  // Left-side readability veil, under the Kite so the hero ship stays crisp.
+  const veil = ctx.createLinearGradient(0, 0, 820, 0);
+  veil.addColorStop(0, 'rgba(2, 6, 16, 0.76)');
+  veil.addColorStop(0.56, 'rgba(2, 6, 16, 0.4)');
+  veil.addColorStop(1, 'rgba(2, 6, 16, 0)');
+  ctx.fillStyle = veil;
+  ctx.fillRect(0, 0, 840, VIEW_H);
+
+  const shipP = { x: 742, y: 550 };
+  // Engine wake first, so the hull sits cleanly on top of its own trail.
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
-  for (let i = 0; i < 24; i++) {
-    const back = 28 + i * 7;
-    const a = 0.28 * (1 - i / 24);
-    const wobble = Math.sin(i * 1.8 + state.time) * 4;
+  for (let i = 0; i < 38; i++) {
+    const back = 30 + i * 6.5;
+    const a = 0.34 * (1 - i / 38);
+    const wobble = Math.sin(i * 1.8 + state.time) * 4.5;
     ctx.fillStyle = i % 3 === 0 ? `rgba(255, 190, 104, ${a})` : `rgba(110, 247, 255, ${a})`;
     ctx.beginPath();
-    ctx.arc(shipP.x - Math.cos(state.ship.angle) * back + Math.sin(state.ship.angle) * wobble, shipP.y - Math.sin(state.ship.angle) * back - Math.cos(state.ship.angle) * wobble, 2 + (i % 3), 0, TAU);
+    ctx.arc(
+      shipP.x - Math.cos(state.ship.angle) * back + Math.sin(state.ship.angle) * wobble,
+      shipP.y - Math.sin(state.ship.angle) * back - Math.cos(state.ship.angle) * wobble,
+      1.8 + (i % 4),
+      0,
+      TAU,
+    );
     ctx.fill();
   }
   ctx.restore();
-
-  // Left-side readability veil.
-  const veil = ctx.createLinearGradient(0, 0, 800, 0);
-  veil.addColorStop(0, 'rgba(2, 6, 16, 0.72)');
-  veil.addColorStop(0.55, 'rgba(2, 6, 16, 0.36)');
-  veil.addColorStop(1, 'rgba(2, 6, 16, 0)');
-  ctx.fillStyle = veil;
-  ctx.fillRect(0, 0, 820, VIEW_H);
+  drawShip(ctx, {
+    ...state,
+    ship: {
+      ...state.ship,
+      x: state.camera.x + shipP.x - VIEW_W / 2,
+      y: state.camera.y + shipP.y - VIEW_H / 2,
+    },
+  }, 1.82);
 
   setFont(ctx, 9, 700, MONO);
   ctx.fillStyle = C.gold;
@@ -1483,80 +1876,20 @@ function drawTitle(ctx, state) {
   ctx.fillRect(82, 365, 70, 2);
 
   setFont(ctx, 15, 500, BODY);
-  ctx.fillStyle = 'rgba(224, 243, 252, 0.92)';
-  ctx.fillText('Six lost worlds. One failing ship.', 84, 397);
-  setFont(ctx, 11, 500, MONO);
-  ctx.fillStyle = 'rgba(148, 195, 214, 0.92)';
-  ctx.fillText('Chart the Reach. Salvage what still glows. Bring the archive home.', 84, 419);
+  ctx.fillStyle = 'rgba(224, 243, 252, 0.94)';
+  ctx.fillText('Five lost worlds. One failing ship. Bring the archive home.', 84, 400);
 
-  const start = { x: 84, y: 445, w: 316, h: 61 };
+  const start = { x: 84, y: 440, w: 316, h: 61 };
   drawButton(ctx, start, 'BEGIN EXPEDITION', 'ENTER / CLICK TO LAUNCH', { primary: true });
   state.ui = { start };
-  setFont(ctx, 8, 500, MONO);
-  ctx.fillStyle = C.dim;
-  ctx.fillText('P PAUSE   ·   M MUTE   ·   R RESTART   ·   NO NETWORK REQUIRED', 85, 526);
-
-  // How to play manual.
-  const manual = { x: 80, y: 570, w: 770, h: 157 };
-  drawPanel(ctx, manual.x, manual.y, manual.w, manual.h, {
-    r: 12,
-    fill: 'rgba(3, 12, 24, 0.82)',
-    stroke: 'rgba(105, 215, 255, 0.23)',
-    accent: C.cyan,
-    shadow: true,
-  });
-  setFont(ctx, 8.5, 700, MONO);
-  ctx.fillStyle = C.cyan;
-  trackedText(ctx, 'FLIGHT MANUAL', manual.x + 20, manual.y + 25, 1.4);
-  const cols = [
-    { x: manual.x + 22, label: 'FLY', value: 'WASD / ARROWS', detail: 'rotate + thrust', color: C.cyan },
-    { x: manual.x + 218, label: 'STEER', value: 'CLICK A WORLD', detail: 'set an approach vector', color: C.gold },
-    { x: manual.x + 422, label: 'DOCK', value: 'E NEAR TARGET', detail: 'collect or refuel', color: C.teal },
-    { x: manual.x + 608, label: 'CARE', value: 'FUEL IS LIFE', detail: 'wrecks still hold cells', color: C.coral },
-  ];
-  for (const col of cols) {
-    ctx.fillStyle = hexA(col.color, 0.9);
-    ctx.fillRect(col.x, manual.y + 49, 2, 48);
-    setFont(ctx, 7.5, 700, MONO);
-    ctx.fillStyle = col.color;
-    trackedText(ctx, col.label, col.x + 12, manual.y + 58, 1);
-    setFont(ctx, 10.5, 700, MONO);
-    ctx.fillStyle = C.ink;
-    ctx.fillText(col.value, col.x + 12, manual.y + 75);
-    setFont(ctx, 8.5, 500, MONO);
-    ctx.fillStyle = C.mute;
-    ctx.fillText(col.detail, col.x + 12, manual.y + 89);
-  }
-  setFont(ctx, 8, 500, MONO);
-  ctx.fillStyle = C.dim;
-  ctx.fillText('MISSION // Chart all 6 worlds · recover 120 resource units · return to Beacon Prime.', manual.x + 22, manual.y + 127);
-  // Right-side mission card.
-  const mission = { x: 870, y: 592, w: 330, h: 132 };
-  drawPanel(ctx, mission.x, mission.y, mission.w, mission.h, {
-    r: 12,
-    fill: 'rgba(3, 12, 24, 0.78)',
-    stroke: 'rgba(255, 211, 122, 0.25)',
-    accent: C.gold,
-    shadow: true,
-  });
   setFont(ctx, 8, 700, MONO);
-  ctx.fillStyle = C.gold;
-  trackedText(ctx, 'FIELD NOTE // 001', mission.x + 20, mission.y + 24, 1.2);
-  setFont(ctx, 14, 700, BODY);
-  ctx.fillStyle = C.ink;
-  ctx.fillText('The last harbor is lit.', mission.x + 20, mission.y + 50);
-  setFont(ctx, 9, 500, MONO);
-  ctx.fillStyle = C.soft;
-  ctx.fillText('Beacon Prime is home. Everything', mission.x + 20, mission.y + 70);
-  ctx.fillText('between here and the dark is yours', mission.x + 20, mission.y + 85);
-  ctx.fillText('to chart — if the fuel holds.', mission.x + 20, mission.y + 100);
-  ctx.fillStyle = C.teal;
-  ctx.fillText('— SCOUT KITE, LOG 001', mission.x + 20, mission.y + 119);
+  ctx.fillStyle = 'rgba(148, 195, 214, 0.9)';
+  trackedText(ctx, 'WASD FLY  ·  CLICK COURSE  ·  E DOCK  ·  SHIFT BOOST  ·  P PAUSE  ·  M MUTE  ·  R RESTART', 85, 538, 0.35);
 
   setFont(ctx, 7.5, 500, MONO);
   ctx.fillStyle = 'rgba(91, 130, 151, 0.85)';
   ctx.textAlign = 'center';
-  ctx.fillText('STARLIGHT DRIFT  ·  AN ORIGINAL BROWSER GAME  ·  WASD + MOUSE', VIEW_W / 2, 782);
+  ctx.fillText('STARLIGHT DRIFT  ·  AN ORIGINAL BROWSER GAME  ·  NO NETWORK REQUIRED', VIEW_W / 2, 782);
   ctx.textAlign = 'left';
 }
 
@@ -1578,7 +1911,7 @@ function drawRouteMap(ctx, state, x, y, w, h) {
   const oy = y + 32 + (mapH - state.world.height * scale) / 2;
   const mx = (v) => ox + v * scale;
   const my = (v) => oy + v * scale;
-  ctx.strokeStyle = 'rgba(255, 211, 122, 0.16)';
+  ctx.strokeStyle = 'rgba(255, 211, 122, 0.14)';
   ctx.lineWidth = 0.8;
   for (let i = 1; i < 4; i++) {
     ctx.beginPath();
@@ -1586,11 +1919,36 @@ function drawRouteMap(ctx, state, x, y, w, h) {
     ctx.lineTo(x + w - pad, y + 32 + (mapH / 4) * i);
     ctx.stroke();
   }
-  const order = ['kestrel', 'ember', 'frost', 'cinder', 'tide', 'beacon'];
+
+  // Route order follows the expedition log: Beacon departure first, then each
+  // "First contact" in the order it was recorded.
+  const order = [];
+  const addId = (id) => {
+    if (id && !order.includes(id)) order.push(id);
+  };
+  const entries = (state.summary?.log ?? state.log ?? []).slice().sort((a, b) => a.time - b.time);
+  for (const entry of entries) {
+    if (!entry?.text) continue;
+    if (entry.text.startsWith('Departed Beacon Prime')) addId('beacon');
+    const contact = entry.text.match(/^First contact — (.+?) \/\//);
+    if (!contact) continue;
+    const planet = state.planets.find((p) => p.name === contact[1]);
+    if (planet) addId(planet.id);
+  }
+  for (const p of state.planets) {
+    if (p.id === 'beacon' || state.visited?.has?.(p.id)) addId(p.id);
+  }
+  if (!order.includes('beacon')) addId('beacon');
   const points = order.map((id) => state.planets.find((p) => p.id === id)).filter(Boolean);
-  ctx.strokeStyle = 'rgba(255, 211, 122, 0.34)';
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 5]);
+
+  // Thick underglow plus a brighter core reads as a flown route, not a grid line.
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(255, 193, 104, 0.2)';
+  ctx.lineWidth = 5;
+  ctx.shadowColor = 'rgba(255, 193, 104, 0.55)';
+  ctx.shadowBlur = 8;
   ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
@@ -1598,22 +1956,44 @@ function drawRouteMap(ctx, state, x, y, w, h) {
     else ctx.lineTo(mx(p.x), my(p.y));
   }
   ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255, 225, 163, 0.72)';
+  ctx.lineWidth = 1.8;
+  ctx.setLineDash([5, 4]);
+  ctx.stroke();
   ctx.setLineDash([]);
-  for (const p of points) {
+  ctx.restore();
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
     const px = mx(p.x);
     const py = my(p.y);
     ctx.fillStyle = p.accent;
     ctx.beginPath();
-    ctx.arc(px, py, 4, 0, TAU);
+    ctx.arc(px, py, 3.2, 0, TAU);
     ctx.fill();
-    ctx.strokeStyle = hexA(p.accent, 0.36);
+    ctx.strokeStyle = hexA(p.accent, 0.4);
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(px, py, 8, 0, TAU);
+    ctx.arc(px, py, 7, 0, TAU);
+    ctx.stroke();
+    // Number badge offset up-right so it never sits on the route or planet name.
+    const bx = px + 8;
+    const by = py - 8;
+    ctx.fillStyle = 'rgba(4, 13, 25, 0.96)';
+    ctx.strokeStyle = hexA(p.accent, 0.8);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(bx, by, 5.4, 0, TAU);
+    ctx.fill();
     ctx.stroke();
     setFont(ctx, 6.5, 700, MONO);
-    ctx.fillStyle = 'rgba(208, 239, 250, 0.8)';
+    ctx.fillStyle = C.ink;
     ctx.textAlign = 'center';
-    ctx.fillText(p.name.split(' ')[0].toUpperCase(), px, py + 18);
+    ctx.fillText(String(i + 1), bx, by + 2.3);
+    setFont(ctx, 6.3, 700, MONO);
+    ctx.fillStyle = 'rgba(208, 239, 250, 0.8)';
+    ctx.fillText(p.name.split(' ')[0].toUpperCase(), px, py + 17);
     ctx.textAlign = 'left';
   }
 }
@@ -1632,6 +2012,8 @@ function drawConclusion(ctx, state) {
     cargo: state.cargo,
     credits: state.credits,
     visited: state.visited.size,
+    fuel: state.fuel,
+    hull: state.hull,
     log: state.log,
   };
   const px = 150;
@@ -1687,43 +2069,77 @@ function drawConclusion(ctx, state) {
   );
   ctx.textAlign = 'left';
 
+  const grade = won ? (summary.grade ?? 'A') : '—';
+  const gradeColor = grade === 'S' ? C.gold : grade === 'A' ? C.teal : grade === 'B' ? C.soft : C.coral;
+  if (won) {
+    const gx = px + pw - 150;
+    const gy = py + 42;
+    drawPanel(ctx, gx, gy, 118, 79, {
+      r: 10,
+      fill: 'rgba(255, 199, 106, 0.08)',
+      stroke: hexA(gradeColor, 0.5),
+      accent: gradeColor,
+      brackets: false,
+      shadow: true,
+    });
+    setFont(ctx, 6.8, 700, MONO);
+    ctx.fillStyle = gradeColor;
+    ctx.textAlign = 'center';
+    trackedText(ctx, 'EXPEDITION GRADE', gx + 59, gy + 20, 0.8);
+    setFont(ctx, 39, 900, DISPLAY);
+    ctx.fillStyle = gradeColor;
+    ctx.shadowColor = hexA(gradeColor, 0.45);
+    ctx.shadowBlur = 16;
+    ctx.fillText(grade, gx + 59, gy + 60);
+    ctx.shadowBlur = 0;
+    ctx.textAlign = 'left';
+    setFont(ctx, 10.5, 500, MONO);
+    ctx.fillStyle = C.soft;
+    ctx.textAlign = 'center';
+    const comment = gradeComment(grade);
+    ctx.fillText(`${grade}  —  ${comment}`, VIEW_W / 2, py + 138);
+    ctx.textAlign = 'left';
+  }
+
+  const hullValue = Math.round(summary.hull ?? state.hull ?? 100);
   const stats = [
     { label: 'MISSION TIME', value: fmtTime(summary.time), sub: 'T+ SINCE LAUNCH', color: C.cyan },
     { label: 'RESOURCES', value: `${summary.cargo}`, sub: `OF ${GOAL_RESOURCES} REQUIRED`, color: C.gold },
+    { label: 'HULL', value: `${hullValue}%`, sub: 'INTEGRITY', color: hullValue >= 80 ? C.green : hullValue >= 40 ? C.gold : C.coral },
     { label: 'WORLDS', value: `${summary.visited}/6`, sub: 'CHARTED', color: C.teal },
-    { label: 'CREDITS', value: fmtNumber(summary.credits), sub: 'SALVAGE VALUE', color: C.ink },
+    { label: 'SALVAGE', value: fmtNumber(summary.credits), sub: `${summary.cargo} CARGO × 8 CR`, color: C.ink },
   ];
-  const cardW = 216;
-  const gap = 16;
+  const cardW = 167;
+  const gap = 13;
   const startX = px + 40;
   for (let i = 0; i < stats.length; i++) {
     const card = stats[i];
     const cx = startX + i * (cardW + gap);
-    const cy = py + 146;
+    const cy = py + 156;
     drawPanel(ctx, cx, cy, cardW, 80, {
       r: 8,
       fill: 'rgba(8, 22, 37, 0.7)',
       stroke: 'rgba(119, 204, 230, 0.17)',
       brackets: false,
     });
-    setFont(ctx, 7.5, 700, MONO);
+    setFont(ctx, 7.2, 700, MONO);
     ctx.fillStyle = C.mute;
-    trackedText(ctx, card.label, cx + 14, cy + 20, 0.9);
-    setFont(ctx, 29, 700, MONO);
+    trackedText(ctx, card.label, cx + 13, cy + 20, 0.6);
+    setFont(ctx, 25, 700, MONO);
     ctx.fillStyle = card.color;
-    ctx.fillText(card.value, cx + 14, cy + 49);
-    setFont(ctx, 6.5, 500, MONO);
+    ctx.fillText(card.value, cx + 13, cy + 48);
+    setFont(ctx, 6.2, 500, MONO);
     ctx.fillStyle = C.dim;
-    ctx.fillText(card.sub, cx + 14, cy + 65);
+    ctx.fillText(card.sub, cx + 13, cy + 65);
   }
 
-  drawRouteMap(ctx, state, px + 40, py + 247, 404, 252);
+  drawRouteMap(ctx, state, px + 40, py + 257, 404, 242);
 
   // Highlight reel.
   const hx = px + 464;
-  const hy = py + 247;
+  const hy = py + 257;
   const hw = pw - 504;
-  const hh = 252;
+  const hh = 242;
   drawPanel(ctx, hx, hy, hw, hh, {
     r: 9,
     fill: 'rgba(4, 14, 27, 0.68)',
@@ -1766,12 +2182,12 @@ function drawConclusion(ctx, state) {
     ctx.fillText('"Not every light in the dark is a star. Some of them are ours."', VIEW_W / 2, py + 537);
     setFont(ctx, 8, 500, MONO);
     ctx.fillStyle = C.dim;
-    ctx.fillText(`Final fuel ${Math.round(summary.fuel)}%  ·  ${summary.cargo} resource units  ·  ${summary.visited} worlds charted  ·  ${fmtNumber(summary.credits)} credits`, VIEW_W / 2, py + 556);
+    ctx.fillText(`Final fuel ${Math.round(summary.fuel)}%  ·  hull ${hullValue}%  ·  ${summary.cargo} resource units  ·  ${fmtNumber(summary.credits)} salvage`, VIEW_W / 2, py + 556);
   } else {
     ctx.fillText('Beacon Prime heard the last packet. The Reach remembers.', VIEW_W / 2, py + 537);
     setFont(ctx, 8, 500, MONO);
     ctx.fillStyle = C.dim;
-    ctx.fillText(`Run ended at ${fmtTime(summary.time)}  ·  ${summary.cargo} resource units aboard  ·  ${summary.visited}/6 worlds charted`, VIEW_W / 2, py + 556);
+    ctx.fillText(`Run ended at ${fmtTime(summary.time)}  ·  hull ${hullValue}%  ·  ${summary.cargo} resource units aboard  ·  ${summary.visited}/6 worlds charted`, VIEW_W / 2, py + 556);
   }
   ctx.textAlign = 'left';
 
