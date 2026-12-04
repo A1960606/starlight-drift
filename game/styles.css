@@ -1,0 +1,102 @@
+:root {
+  color-scheme: dark;
+  --ink: #eaf9ff;
+  --void: #02040b;
+  --cyan: #6ef7ff;
+  --gold: #ffd37a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(ellipse at 68% 24%, rgba(31, 72, 124, 0.28), transparent 42%),
+    radial-gradient(ellipse at 22% 78%, rgba(43, 24, 83, 0.3), transparent 46%),
+    #010307;
+  font-family: "Trebuchet MS", "DejaVu Sans", sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+#stage {
+  position: relative;
+  width: min(100vw, 160vh);
+  max-height: 100vh;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--void);
+  border: 1px solid rgba(121, 213, 244, 0.18);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.8),
+    0 26px 100px rgba(0, 0, 0, 0.78),
+    0 0 90px rgba(49, 154, 196, 0.08);
+  isolation: isolate;
+}
+
+#game {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #030711;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* A very restrained CRT scanline pass; the game art itself is already textured. */
+#stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(231, 251, 255, 0.042) 0,
+    rgba(231, 251, 255, 0.042) 1px,
+    rgba(0, 0, 0, 0) 1px,
+    rgba(0, 0, 0, 0) 3px
+  );
+  mix-blend-mode: soft-light;
+  opacity: 0.5;
+}
+
+#stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at center, transparent 48%, rgba(1, 4, 10, 0.28) 100%),
+    linear-gradient(90deg, rgba(1, 4, 10, 0.1), transparent 6%, transparent 94%, rgba(1, 4, 10, 0.1));
+}
+
+noscript {
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--gold);
+  font-size: 0.85rem;
+  letter-spacing: 0.08em;
+}
+
+@media (max-aspect-ratio: 16 / 10) {
+  #stage {
+    width: 100vw;
+    border-left: 0;
+    border-right: 0;
+  }
+}
