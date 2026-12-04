@@ -143,17 +143,21 @@ function makeDock(seed) {
   state.hullInvulnUntil = 0;
   setVisited(state, ['beacon', 'kestrel', 'ember']);
   const station = state.stations.find((s) => s.id === 'wayfarer') ?? state.stations[0];
-  // Lower-left of the wreck, outside its plaque band (plaque renders below the
-  // station) so the derelict nameplate stays fully readable.
-  state.ship.x = station.x - 110;
-  state.ship.y = station.y + 55;
+  // Wreck + ship ride the center-lower third (vertical ~45-53%), with the ship
+  // approaching from the lower right so the plaque under the wreck stays fully
+  // readable. Camera y 940 keeps the Kestrel wholly above the viewport and the
+  // Frostveil arc tucked behind the discovery log — no half worlds up top.
+  state.ship.x = station.x + 150;
+  state.ship.y = station.y + 20;
   state.ship.angle = Math.atan2(station.y - state.ship.y, station.x - state.ship.x);
   state.ship.vx = 0;
   state.ship.vy = 0;
   state.ship.thrust = 0.12;
-  state.camera.x = 560;
-  state.camera.y = 700;
+  state.camera.x = 830;
+  state.camera.y = 940;
   state.course = null;
+  state.dockedAt = station.id;
+  state.dockedUntil = state.time + 60;
   clearLog(state);
   log(state, 0, 'Departed Beacon Prime // home port charted.', 'system');
   log(state, 63, 'First contact — Verdant Kestrel // 26 Bio Samples.', 'discover');

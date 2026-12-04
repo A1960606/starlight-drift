@@ -62,6 +62,8 @@ export function createState(seed = 1, options = {}) {
     hull: MAX_HULL,
     maxHull: MAX_HULL,
     hullInvulnUntil: 0,
+    dockedAt: null,
+    dockedUntil: 0,
     cargo: 0,
     credits: 0,
     ship,
@@ -175,6 +177,10 @@ export function dockAt(state, kind, target) {
     const patch = Math.min(40, hullNeed);
     state.fuel = state.maxFuel;
     state.hull = Math.min(state.maxHull, state.hull + 40);
+    // Recent-service window: the target card reads DOCKED instead of nudging
+    // another click-to-plot right after a docking.
+    state.dockedAt = target.id;
+    state.dockedUntil = state.time + 14;
     if (patch > 0) {
       addLog(state, `Hull patched +${Math.round(patch)} // ${target.name}.`, 'fuel');
     }
@@ -247,7 +253,7 @@ export function computeGrade(state) {
 }
 
 export function gradeComment(grade) {
-  if (grade === 'S') return 'Clean lines, full tanks, home before dark.';
+  if (grade === 'S') return 'Clean lines, steady hands, home before dark.';
   if (grade === 'A') return 'Archive secure. The Reach left its marks.';
   return 'Signal recovered. The Kite limps home with a story.';
 }

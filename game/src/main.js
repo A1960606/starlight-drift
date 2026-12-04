@@ -175,7 +175,7 @@ function hudHit(x, y) {
     pointInRect(x, y, { x: 24, y: 20, w: 356, h: 238 }) ||
     pointInRect(x, y, { x: 934, y: 20, w: 322, h: 190 }) ||
     pointInRect(x, y, { x: 934, y: 218, w: 322, h: 126 }) ||
-    pointInRect(x, y, { x: 24, y: 566, w: 500, h: 210 }) ||
+    pointInRect(x, y, { x: 24, y: 566, w: 500, h: 192 }) ||
     pointInRect(x, y, { x: 450, y: 766, w: 500, h: 22 })
   );
 }

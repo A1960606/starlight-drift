@@ -152,7 +152,7 @@ const HUD_RECTS = [
   { x: 24, y: 20, w: 356, h: 238 },
   { x: 934, y: 20, w: 322, h: 190 },
   { x: 934, y: 218, w: 322, h: 126 },
-  { x: 24, y: 566, w: 500, h: 210 },
+  { x: 24, y: 566, w: 500, h: 192 },
   { x: 450, y: 766, w: 500, h: 22 },
 ];
 const LABEL_MARGIN = 8;
@@ -497,8 +497,14 @@ function drawStation(ctx, state, station) {
 
   // Derelict designation plaque. Laid out in screen space so it can dodge the
   // HUD and every other nameplate in the frame. Skipped when the station is
-  // mostly off-canvas — clamping the plaque back would land it on the HUD.
+  // mostly off-canvas or anchored under a HUD panel — clamping the plaque back
+  // would land it on the HUD or on the station art.
   if (p.x < -40 || p.x > VIEW_W + 40 || p.y < -40 || p.y > VIEW_H + 40) return;
+  for (const blocker of labelFrame?.blockers ?? []) {
+    if (p.x > blocker.x - LABEL_MARGIN && p.x < blocker.x + blocker.w + LABEL_MARGIN && p.y > blocker.y - LABEL_MARGIN && p.y < blocker.y + blocker.h + LABEL_MARGIN) {
+      return;
+    }
+  }
   const w = 174;
   const h = 41;
   const rect = placeLabel(p.x, p.y, w, h, { x: p.x - w / 2, y: p.y + 48 }, 30, 20);
@@ -795,6 +801,15 @@ function drawPlanetLabel(ctx, state, planet, sx, sy, scale = 1) {
   // those back on-screen would park them on top of the HUD panels.
   const margin = r + 40;
   if (sx < -margin || sx > VIEW_W + margin || sy < -margin || sy > VIEW_H + margin) return;
+  // A world mostly past the right/bottom edge, or anchored under a HUD panel,
+  // has no honest place for a nameplate — skipping beats clamping it onto the
+  // panel or onto its own sprite.
+  if (sx - r * 0.6 < 0 || sx + r * 0.6 > VIEW_W || sy - r * 0.6 < 0 || sy + r * 0.6 > VIEW_H) return;
+  for (const blocker of labelFrame?.blockers ?? []) {
+    if (sx > blocker.x - LABEL_MARGIN && sx < blocker.x + blocker.w + LABEL_MARGIN && sy > blocker.y - LABEL_MARGIN && sy < blocker.y + blocker.h + LABEL_MARGIN) {
+      return;
+    }
+  }
   const width = 216;
   const height = 47;
   const preferred = { x: sx - width / 2, y: sy + r + 26 };
@@ -1619,8 +1634,15 @@ function drawTargetCard(ctx, state) {
     ctx.fillText(`RANGE ${fmtNumber(d)} KM`, x + w - 16, y + 110);
     ctx.textAlign = 'left';
   } else {
+    // P1-4/P1-5: no duplicated RANGE/AUTOPILOT copy; a freshly serviced dock
+    // reads as serviced instead of inviting another click-to-plot.
+    const dockedHere = kind === 'station' && state.dockedAt === target.id && state.time < (state.dockedUntil ?? 0);
     ctx.fillStyle = C.soft;
-    ctx.fillText(state.course ? `RANGE ${fmtNumber(d)} KM  ·  AUTOPILOT READY` : `RANGE ${fmtNumber(d)} KM  ·  CLICK TO PLOT`, x + 16, y + 110);
+    ctx.fillText(
+      dockedHere ? 'DOCKED  ·  FUEL + HULL RESTORED' : state.course ? `RANGE ${fmtNumber(d)} KM` : `RANGE ${fmtNumber(d)} KM  ·  CLICK TO PLOT`,
+      x + 16,
+      y + 110,
+    );
     ctx.textAlign = 'right';
     ctx.fillStyle = C.gold;
     ctx.fillText(kind === 'station' ? 'FUEL' : 'ARCHIVE', x + w - 16, y + 110);
@@ -1632,7 +1654,8 @@ function drawLog(ctx, state) {
   const x = 24;
   const y = 566;
   const w = 500;
-  const h = 210;
+  // Bottom edge stays above the hotkey bar (y 766) so the two never overlap.
+  const h = 192;
   drawPanel(ctx, x, y, w, h, {
     r: 11,
     fill: 'rgba(3, 11, 23, 0.82)',
@@ -1649,7 +1672,7 @@ function drawLog(ctx, state) {
   ctx.textAlign = 'left';
   const entries = state.log.slice(-5);
   for (let i = 0; i < 5; i++) {
-    const rowY = y + 52 + i * 29;
+    const rowY = y + 52 + i * 26;
     if (i < entries.length) {
       const entry = entries[i];
       const latest = i === entries.length - 1;
@@ -1884,7 +1907,7 @@ function drawTitle(ctx, state) {
   state.ui = { start };
   setFont(ctx, 8, 700, MONO);
   ctx.fillStyle = 'rgba(148, 195, 214, 0.9)';
-  trackedText(ctx, 'WASD FLY  ·  CLICK COURSE  ·  E DOCK  ·  SHIFT BOOST  ·  P PAUSE  ·  M MUTE  ·  R RESTART', 85, 538, 0.35);
+  trackedText(ctx, 'WASD FLY  ·  SHIFT BOOST  ·  CLICK COURSE  ·  E DOCK  ·  P PAUSE  ·  M MUTE  ·  R RESTART', 85, 538, 0.35);
 
   setFont(ctx, 7.5, 500, MONO);
   ctx.fillStyle = 'rgba(91, 130, 151, 0.85)';
@@ -2084,12 +2107,13 @@ function drawConclusion(ctx, state) {
     });
     setFont(ctx, 6.8, 700, MONO);
     ctx.fillStyle = gradeColor;
-    ctx.textAlign = 'center';
-    trackedText(ctx, 'EXPEDITION GRADE', gx + 59, gy + 20, 0.8);
+    ctx.textAlign = 'left';
+    trackedText(ctx, 'EXPEDITION GRADE', gx + 59, gy + 20, 0.8, 'center');
     setFont(ctx, 39, 900, DISPLAY);
     ctx.fillStyle = gradeColor;
     ctx.shadowColor = hexA(gradeColor, 0.45);
     ctx.shadowBlur = 16;
+    ctx.textAlign = 'center';
     ctx.fillText(grade, gx + 59, gy + 60);
     ctx.shadowBlur = 0;
     ctx.textAlign = 'left';
